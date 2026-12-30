@@ -1,0 +1,158 @@
+/// The tasks API: its JSON types, its routes, and an in-memory implementation.
+namespace blood_api_demo
+
+@derive(std.Json, Eq, Show)
+pub struct Task {
+    pub id: u64,
+    pub title: str,
+    pub done: bool,
+}
+
+/// Body of `POST /tasks`.
+@derive(std.Json)
+pub struct Task.Draft {
+    pub title: str,
+}
+
+/// Body of `PATCH /tasks/{id}`. A field that is left out keeps its value.
+@derive(std.Json)
+pub struct Task.Patch {
+    pub title: Option<str>,
+    pub done: Option<bool>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Health {
+    pub status: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TaskError { Missing, BlankTitle }
+
+impl http.Status for TaskError {
+    fn status(e: Self) -> u16 {
+        match e {
+            TaskError.Missing => 404,
+            TaskError.BlankTitle => 422,
+        }
+    }
+}
+
+/// `@derive(http.Api)` turns these signatures into a router (`Tasks.Http.App`), a typed client
+/// (`Tasks.Http.Client`) and a list of the routes (`Tasks.Http.contract()`). When you change a
+/// route, change `OPENAPI_JSON` too.
+@derive(http.Api)
+@http.Api(description: "Tasks API")
+pub service Tasks {
+    @http.get(path: "/health", description: "Report that the server is up")
+    fn health() -> Health
+
+    @http.get(path: "/", description: "Redirect to the docs")
+    fn home() -> http.Response
+
+    @http.get(path: "/docs", description: "Show the API in Swagger UI")
+    fn docs() -> http.Response
+
+    @http.get(path: "/openapi.json", description: "Describe this API")
+    fn openapi() -> http.Response
+
+    @http.get(path: "/tasks", description: "List tasks, optionally filtered by ?done=")
+    fn list(done: Option<bool>) -> Vec<Task>
+
+    @http.get(path: "/tasks/{id}", description: "Fetch one task")
+    fn get(id: u64) -> Task fails { TaskError }
+
+    @http.post(path: "/tasks", status: 201, description: "Create a task")
+    @http.body(draft)
+    fn add(draft: Task.Draft) -> Task fails { TaskError }
+
+    @http.patch(path: "/tasks/{id}", description: "Change a task's title or done flag")
+    @http.body(patch)
+    fn update(id: u64, patch: Task.Patch) -> Task fails { TaskError }
+
+    @http.delete(path: "/tasks/{id}", description: "Delete a task")
+    fn remove(id: u64) -> () fails { TaskError }
+}
+
+/// Everything the in-memory layer keeps. `next_id` only grows, so a deleted id is never reused.
+priv struct Store {
+    next_id: u64,
+    tasks: Vec<Task>,
+}
+
+priv fn clean_title(raw: str) -> str fails { TaskError } {
+    let title = raw.trim()
+    if title.len() == 0 { fail TaskError.BlankTitle }
+    title
+}
+
+/// Keeps tasks in memory: they are gone when the server stops.
+pub layer Tasks.Memory: Tasks {
+    let store: std.sync.Shared<std.sync.Mutex<Store>> =
+        std.sync.Shared.new_mutex<Store>(Store { next_id: 1, tasks: [] })
+
+    fn health() -> Health { Health { status: "ok" } }
+
+    fn home() -> http.Response {
+        http.Response.status(302).with_header("Location", "/docs")
+    }
+
+    fn docs() -> http.Response {
+        http.Response.text(200, DOCS_HTML.clone()).with_content_type("text/html; charset=utf-8")
+    }
+
+    fn openapi() -> http.Response {
+        http.Response.text(200, OPENAPI_JSON.clone()).with_content_type("application/json")
+    }
+
+    fn list(done: Option<bool>) -> Vec<Task> {
+        std.sync.Shared.with_mutex(store, { s =>
+            match done {
+                .Some(want) => s.tasks.filter({ t => t.done == want }),
+                .None => s.tasks.clone(),
+            }
+        })
+    }
+
+    fn get(id: u64) -> Task fails { TaskError } {
+        let found = std.sync.Shared.with_mutex(store, { s => s.tasks.find({ t => t.id == id }) })
+        found ?? fail TaskError.Missing
+    }
+
+    fn add(draft: Task.Draft) -> Task fails { TaskError } {
+        let title = clean_title(draft.title)?
+        std.sync.Shared.with_mutex(store, { mut s =>
+            let made = Task { id: s.next_id, title: title.clone(), done: false }
+            s.next_id += 1
+            s.tasks.push(made.clone())
+            made
+        })
+    }
+
+    fn update(id: u64, patch: Task.Patch) -> Task fails { TaskError } {
+        let title: Option<str> = match patch.title {
+            .Some(raw) => .Some(clean_title(raw)?),
+            .None => .None,
+        }
+        let changed: Option<Task> = std.sync.Shared.with_mutex(store, { mut s =>
+            match s.tasks.find_index({ t => t.id == id }) {
+                .Some(i) => {
+                    if title is .Some(new_title) { s.tasks[i].title = new_title.clone() }
+                    if patch.done is .Some(new_done) { s.tasks[i].done = new_done }
+                    .Some(s.tasks[i].clone())
+                },
+                .None => .None,
+            }
+        })
+        changed ?? fail TaskError.Missing
+    }
+
+    fn remove(id: u64) -> () fails { TaskError } {
+        let removed: bool = std.sync.Shared.with_mutex(store, { mut s =>
+            let before = s.tasks.len()
+            s.tasks.retain({ t => t.id != id })
+            s.tasks.len() < before
+        })
+        if !removed { fail TaskError.Missing }
+    }
+}

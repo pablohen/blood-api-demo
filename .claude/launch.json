@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "blood-api-demo",
+      "runtimeExecutable": "blood",
+      "runtimeArgs": ["run"],
+      "port": 8080
+    }
+  ]
+}

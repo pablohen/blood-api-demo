@@ -1,0 +1,115 @@
+/// Calls the API through its generated client and router, in memory: no socket is opened.
+namespace blood_api_demo
+
+test "a new task can be read back" {
+    provide { Tasks.Memory, Tasks.Http.App, http.Call.Loopback } {
+        let api = Tasks.Http.Client { base: "http://local" }
+        let made = api.add(Task.Draft { title: "  buy milk " })?
+        assert made == Task { id: 1, title: "buy milk", done: false }
+        let second = api.add(Task.Draft { title: "call home" })?
+        assert api.get(1)? == made
+        assert api.get(2)? == second
+    }
+}
+
+test "list filters by done" {
+    provide { Tasks.Memory, Tasks.Http.App, http.Call.Loopback } {
+        let api = Tasks.Http.Client { base: "http://local" }
+        let _ = api.add(Task.Draft { title: "a" })?
+        let _ = api.add(Task.Draft { title: "b" })?
+        let _ = api.update(2, Task.Patch { title: .None, done: .Some(true) })?
+        assert api.list(.None)?.len() == 2
+        let finished = api.list(.Some(true))?
+        assert finished.len() == 1 && finished[0].id == 2
+        let open = api.list(.Some(false))?
+        assert open.len() == 1 && open[0].id == 1
+    }
+}
+
+test "update changes only the fields it is given" {
+    provide { Tasks.Memory } {
+        let _ = Tasks.add(Task.Draft { title: "a" })?
+        let done = Tasks.update(1, Task.Patch { title: .None, done: .Some(true) })?
+        assert done == Task { id: 1, title: "a", done: true }
+        let renamed = Tasks.update(1, Task.Patch { title: .Some("b"), done: .None })?
+        assert renamed == Task { id: 1, title: "b", done: true }
+        assert Tasks.get(1)? == renamed
+    }
+}
+
+test "a deleted id is gone and never reused" {
+    provide { Tasks.Memory } {
+        let _ = Tasks.add(Task.Draft { title: "a" })?
+        let kept = Tasks.add(Task.Draft { title: "b" })?
+        Tasks.remove(1)?
+        assert (try Tasks.get(1)) is .Err(TaskError.Missing)
+        assert (try Tasks.remove(1)) is .Err(TaskError.Missing)
+        assert Tasks.list(.None) == [kept]
+        Tasks.remove(2)?
+        assert Tasks.add(Task.Draft { title: "c" })?.id == 3
+    }
+}
+
+test "blank titles are refused and change nothing" {
+    provide { Tasks.Memory } {
+        assert (try Tasks.add(Task.Draft { title: "  " })) is .Err(TaskError.BlankTitle)
+        assert Tasks.list(.None).len() == 0
+        let _ = Tasks.add(Task.Draft { title: "a" })?
+        assert (try Tasks.update(1, Task.Patch { title: .Some(""), done: .Some(true) })) is .Err(TaskError.BlankTitle)
+        assert Tasks.get(1)? == Task { id: 1, title: "a", done: false }
+    }
+}
+
+test "each outcome has its HTTP status" {
+    provide { Tasks.Memory, Tasks.Http.App } {
+        assert http.call_req(http.TestReq.get("/health")).status == 200
+        assert http.call_req(http.TestReq.post("/tasks").body_json("{\"title\":\"a\"}")).status == 201
+        assert http.call_req(http.TestReq.post("/tasks").body_json("{\"title\":\" \"}")).status == 422
+        assert http.call_req(http.TestReq.post("/tasks").body_json("{bad")).status == 422
+        assert http.call_req(http.TestReq.get("/tasks?done=maybe")).status == 400
+        assert http.call_req(http.TestReq.patch("/tasks/1").body_json("{\"done\":true}")).status == 200
+        assert http.call_req(http.TestReq.delete("/tasks/1")).status == 204
+        assert http.call_req(http.TestReq.delete("/tasks/1")).status == 404
+        assert http.call_req(http.TestReq.get("/tasks/1")).status == 404
+    }
+}
+
+test "the docs page and its document are served" {
+    provide { Tasks.Memory, Tasks.Http.App } {
+        let home = http.call_req(http.TestReq.get("/"))
+        assert home.status == 302
+        assert home.header("Location") == .Some("/docs")
+        let page = http.call_req(http.TestReq.get("/docs"))
+        assert page.status == 200
+        assert std.text.contains(page.body_text()?, "SwaggerUIBundle")
+        let doc = http.call_req(http.TestReq.get("/openapi.json"))
+        assert doc.status == 200
+        assert doc.body_text()? == OPENAPI_JSON
+    }
+}
+
+test "the OpenAPI document matches the routes" {
+    let paths = std.json.Value.parse(OPENAPI_JSON)?.get("paths")?
+    let expected: u64 = 0
+    for ep in Tasks.Http.contract().endpoints {
+        // The pages that serve the docs are not part of the documented API.
+        if ep.operation == "home" || ep.operation == "docs" || ep.operation == "openapi" { continue }
+        expected += 1
+        let documented = paths.get(ep.path)?.get(std.text.lower(ep.method.name()))?
+        assert documented.get("operationId")?.as_str() == .Some(ep.operation.clone())
+        assert documented.get("responses")?.get_view("${ep.status}") is .Some(_)
+    }
+    let found: u64 = 0
+    if paths is .Object { values, .. } {
+        for i in 0..values.len() { found += values[i].len() }
+    }
+    assert found == expected
+}
+
+test "ports" {
+    assert parse_port("3000") is .Some(3000)
+    assert parse_port("65535") is .Some(65535)
+    assert parse_port("0") is .None
+    assert parse_port("65536") is .None
+    assert parse_port("abc") is .None
+}

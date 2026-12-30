@@ -1,0 +1,37 @@
+/// Serves the tasks API on 127.0.0.1. `PORT` picks the port (default 8080).
+namespace blood_api_demo
+
+const DEFAULT_PORT: u16 = 8080
+
+/// Reads a `PORT` value. `.None` if it isn't a number from 1 to 65535.
+pub fn parse_port(text: str) -> Option<u16> {
+    let n = std.num.parse_u64(text) ?? 0
+    if n >= 1 && n <= 65535 { .Some(n.to_u16()) } else { .None }
+}
+
+pub fn main() -> u8 fails { http.RouteConflict } {
+    provide { std.sys.Host, Tasks.Memory, Tasks.Http.App } {
+        let port: u16 = match std.sys.Env.var("PORT") {
+            .Some(text) => match parse_port(text) {
+                .Some(p) => p,
+                .None => {
+                    std.sys.Stdio.eprintln("PORT must be a number from 1 to 65535, got '$text'")
+                    return 2
+                },
+            },
+            .None => DEFAULT_PORT,
+        }
+        std.sys.Stdio.eprintln("starting on http://localhost:${port} (docs at /docs)")
+        try {
+            http.serve(port)?
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("cannot serve on port ${port}: ${kind}")
+                1
+            },
+            // Only a mistake in the `Tasks` routes gets here, so let it end the program as is.
+            _ => ?,
+        }
+    }
+}
