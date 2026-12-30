@@ -1,24 +1,54 @@
-/// The tasks API: its JSON types, its routes, and an in-memory implementation.
+/// The tasks API: its JSON types, its routes, and the rules in front of the store.
 namespace blood_api_demo
+
+pub const MAX_TAGS: u64 = 10
+/// In characters, not bytes.
+pub const MAX_TAG_LENGTH: u64 = 30
+
+/// Declared from low to high, because `Ord` follows this order.
+@derive(Copy, Eq, Ord, Show, std.Json, http.ParamValue, cli.Value)
+@std.Json(rename_all: "lowercase")
+pub enum Task.Priority {
+    @http.ParamValue(name: "low")
+    Low,
+    @http.ParamValue(name: "normal")
+    Normal,
+    @http.ParamValue(name: "high")
+    High,
+}
 
 @derive(std.Json, Eq, Show)
 pub struct Task {
     pub id: u64,
     pub title: str,
     pub done: bool,
+    pub priority: Task.Priority,
+    /// A calendar date, `YYYY-MM-DD`.
+    pub due: Option<str>,
+    pub tags: Vec<str>,
+    /// RFC 3339 in UTC and whole seconds, like `updated`.
+    pub created: str,
+    pub updated: str,
 }
 
-/// Body of `POST /tasks`.
-@derive(std.Json)
+/// Body of `POST /tasks`. An optional field that is left out or null gets its default.
+@derive(std.Json, Eq, Show)
 pub struct Task.Draft {
     pub title: str,
+    pub priority: Option<Task.Priority> = .None,
+    pub due: Option<str> = .None,
+    pub tags: Option<Vec<str>> = .None,
 }
 
-/// Body of `PATCH /tasks/{id}`. A field that is left out keeps its value.
-@derive(std.Json)
+/// Body of `PATCH /tasks/{id}`. A field that is left out or null keeps its value.
+@derive(std.Json, Eq, Show)
 pub struct Task.Patch {
-    pub title: Option<str>,
-    pub done: Option<bool>,
+    pub title: Option<str> = .None,
+    pub done: Option<bool> = .None,
+    pub priority: Option<Task.Priority> = .None,
+    /// `""` clears the due date, since null already means unchanged.
+    pub due: Option<str> = .None,
+    pub tags: Option<Vec<str>> = .None,
 }
 
 @derive(std.Json, Eq, Show)
@@ -27,13 +57,15 @@ pub struct Health {
 }
 
 @derive(Copy, Eq, Show)
-pub enum TaskError { Missing, BlankTitle }
+pub enum TaskError { Missing, BadQuery, BlankTitle, BadDue, LongTag, TooManyTags, StoreDown }
 
 impl http.Status for TaskError {
     fn status(e: Self) -> u16 {
         match e {
             TaskError.Missing => 404,
-            TaskError.BlankTitle => 422,
+            TaskError.BadQuery => 400,
+            TaskError.BlankTitle | TaskError.BadDue | TaskError.LongTag | TaskError.TooManyTags => 422,
+            TaskError.StoreDown => 500,
         }
     }
 }
@@ -53,11 +85,21 @@ pub service Tasks {
     @http.get(path: "/docs", description: "Show the API in Swagger UI")
     fn docs() -> http.Response
 
+    @http.get(path: "/docs/assets/5.36.0/swagger-ui.css", description: "Style the docs")
+    fn docs_css() -> http.Response
+
+    @http.get(path: "/docs/assets/5.36.0/swagger-ui-bundle.js", description: "Run the docs")
+    fn docs_js() -> http.Response
+
+    @http.get(path: "/app", description: "Show the tasks in a web page")
+    fn app() -> http.Response
+
     @http.get(path: "/openapi.json", description: "Describe this API")
     fn openapi() -> http.Response
 
-    @http.get(path: "/tasks", description: "List tasks, optionally filtered by ?done=")
-    fn list(done: Option<bool>) -> Vec<Task>
+    @http.get(path: "/tasks", description: "List tasks: filtered, sorted and paged by the query")
+    @http.query_struct(query)
+    fn list(query: Task.Query) -> http.With<Vec<Task>> fails { TaskError }
 
     @http.get(path: "/tasks/{id}", description: "Fetch one task")
     fn get(id: u64) -> Task fails { TaskError }
@@ -66,18 +108,12 @@ pub service Tasks {
     @http.body(draft)
     fn add(draft: Task.Draft) -> Task fails { TaskError }
 
-    @http.patch(path: "/tasks/{id}", description: "Change a task's title or done flag")
+    @http.patch(path: "/tasks/{id}", description: "Change some fields of a task")
     @http.body(patch)
     fn update(id: u64, patch: Task.Patch) -> Task fails { TaskError }
 
     @http.delete(path: "/tasks/{id}", description: "Delete a task")
     fn remove(id: u64) -> () fails { TaskError }
-}
-
-/// Everything the in-memory layer keeps. `next_id` only grows, so a deleted id is never reused.
-priv struct Store {
-    next_id: u64,
-    tasks: Vec<Task>,
 }
 
 priv fn clean_title(raw: str) -> str fails { TaskError } {
@@ -86,11 +122,71 @@ priv fn clean_title(raw: str) -> str fails { TaskError } {
     title
 }
 
-/// Keeps tasks in memory: they are gone when the server stops.
-pub layer Tasks.Memory: Tasks {
-    let store: std.sync.Shared<std.sync.Mutex<Store>> =
-        std.sync.Shared.new_mutex<Store>(Store { next_id: 1, tasks: [] })
+priv fn clean_due(due: str) -> str fails { TaskError } {
+    let _ = std.time.parse_date(due) ?? fail TaskError.BadDue
+    due.clone()
+}
 
+priv fn clean_tag(raw: str) -> str fails { TaskError } {
+    let tag = std.text.ascii_lower_str(raw.trim())
+    if tag.char_count() > MAX_TAG_LENGTH { fail TaskError.LongTag }
+    tag
+}
+
+/// Drops blank and repeated tags before counting them.
+priv fn clean_tags(raw: Vec<str>) -> Vec<str> fails { TaskError } {
+    let tags: Vec<str> = []
+    for text in raw {
+        let tag = clean_tag(text)?
+        if tag.len() > 0 && !tags.contains(tag) { tags.push(tag) }
+    }
+    if tags.len() > MAX_TAGS { fail TaskError.TooManyTags }
+    tags
+}
+
+priv fn clean_draft(draft: Task.Draft) -> Task.Draft fails { TaskError } {
+    Task.Draft {
+        title: clean_title(draft.title)?,
+        priority: draft.priority,
+        due: match draft.due { .Some(due) => .Some(clean_due(due)?), .None => .None },
+        tags: match draft.tags { .Some(tags) => .Some(clean_tags(tags)?), .None => .None },
+    }
+}
+
+priv fn clean_patch(patch: Task.Patch) -> Task.Patch fails { TaskError } {
+    Task.Patch {
+        title: match patch.title { .Some(title) => .Some(clean_title(title)?), .None => .None },
+        done: patch.done,
+        priority: patch.priority,
+        due: match patch.due {
+            .Some(due) => .Some(if due.len() == 0 { "" } else { clean_due(due)? }),
+            .None => .None,
+        },
+        tags: match patch.tags { .Some(tags) => .Some(clean_tags(tags)?), .None => .None },
+    }
+}
+
+/// Spells the tag as it is stored. A limit out of range, or a tag no task can have, is a mistake.
+priv fn clean_query(query: Task.Query) -> Task.Query fails { TaskError } {
+    if query.limit is .Some(limit) && (limit < 1 || limit > MAX_LIMIT) { fail TaskError.BadQuery }
+    let cleaned = query.clone()
+    if query.tag is .Some(raw) {
+        let tag = clean_tag(raw) ?? fail TaskError.BadQuery
+        if tag.len() == 0 { fail TaskError.BadQuery }
+        cleaned.tag = .Some(tag)
+    }
+    cleaned
+}
+
+/// The time now in whole seconds, so that all timestamps have the same width and sort as text.
+priv fn timestamp() -> str needs { std.sys.Clock } {
+    let second: i64 = 1_000_000_000
+    let ns = std.sys.Clock.wall().ns
+    std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % second })
+}
+
+/// Answers requests from whichever `TaskStore` is provided.
+pub layer Tasks.Live: Tasks needs { TaskStore, std.sys.Clock } {
     fn health() -> Health { Health { status: "ok" } }
 
     fn home() -> http.Response {
@@ -98,61 +194,50 @@ pub layer Tasks.Memory: Tasks {
     }
 
     fn docs() -> http.Response {
-        http.Response.text(200, DOCS_HTML.clone()).with_content_type("text/html; charset=utf-8")
+        // Another website could show this page in a hidden frame and trick the user into clicking Execute.
+        http.Response.text(200, DOCS_HTML.clone())
+            .with_content_type("text/html; charset=utf-8")
+            .with_header("Content-Security-Policy", "frame-ancestors 'none'")
+    }
+
+    fn docs_css() -> http.Response { docs_asset("text/css; charset=utf-8", SWAGGER_UI_CSS) }
+
+    fn docs_js() -> http.Response { docs_asset("text/javascript; charset=utf-8", SWAGGER_UI_JS) }
+
+    fn app() -> http.Response {
+        http.Response.text(200, PAGE_HTML.clone())
+            .with_content_type("text/html; charset=utf-8")
+            .with_header("Content-Security-Policy", PAGE_POLICY)
     }
 
     fn openapi() -> http.Response {
         http.Response.text(200, OPENAPI_JSON.clone()).with_content_type("application/json")
     }
 
-    fn list(done: Option<bool>) -> Vec<Task> {
-        std.sync.Shared.with_mutex(store, { s =>
-            match done {
-                .Some(want) => s.tasks.filter({ t => t.done == want }),
-                .None => s.tasks.clone(),
-            }
-        })
+    fn list(query: Task.Query) -> http.With<Vec<Task>> fails { TaskError } {
+        let cleaned = clean_query(query)?
+        let Task.Page { tasks, total } = TaskStore.list(cleaned) ?? fail TaskError.StoreDown
+        http.With.ok(tasks).with_header("X-Total-Count", "$total")
     }
 
     fn get(id: u64) -> Task fails { TaskError } {
-        let found = std.sync.Shared.with_mutex(store, { s => s.tasks.find({ t => t.id == id }) })
+        let found = TaskStore.find(id) ?? fail TaskError.StoreDown
         found ?? fail TaskError.Missing
     }
 
     fn add(draft: Task.Draft) -> Task fails { TaskError } {
-        let title = clean_title(draft.title)?
-        std.sync.Shared.with_mutex(store, { mut s =>
-            let made = Task { id: s.next_id, title: title.clone(), done: false }
-            s.next_id += 1
-            s.tasks.push(made.clone())
-            made
-        })
+        let cleaned = clean_draft(draft)?
+        TaskStore.insert(cleaned, timestamp()) ?? fail TaskError.StoreDown
     }
 
     fn update(id: u64, patch: Task.Patch) -> Task fails { TaskError } {
-        let title: Option<str> = match patch.title {
-            .Some(raw) => .Some(clean_title(raw)?),
-            .None => .None,
-        }
-        let changed: Option<Task> = std.sync.Shared.with_mutex(store, { mut s =>
-            match s.tasks.find_index({ t => t.id == id }) {
-                .Some(i) => {
-                    if title is .Some(new_title) { s.tasks[i].title = new_title.clone() }
-                    if patch.done is .Some(new_done) { s.tasks[i].done = new_done }
-                    .Some(s.tasks[i].clone())
-                },
-                .None => .None,
-            }
-        })
+        let cleaned = clean_patch(patch)?
+        let changed = TaskStore.change(id, cleaned, timestamp()) ?? fail TaskError.StoreDown
         changed ?? fail TaskError.Missing
     }
 
     fn remove(id: u64) -> () fails { TaskError } {
-        let removed: bool = std.sync.Shared.with_mutex(store, { mut s =>
-            let before = s.tasks.len()
-            s.tasks.retain({ t => t.id != id })
-            s.tasks.len() < before
-        })
+        let removed = TaskStore.remove(id) ?? fail TaskError.StoreDown
         if !removed { fail TaskError.Missing }
     }
 }

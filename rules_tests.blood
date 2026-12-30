@@ -1,0 +1,191 @@
+/// The rules for task fields and for `GET /tasks`, checked over HTTP requests in memory and against
+/// both stores. Every rule starts from an empty store.
+namespace blood_api_demo
+
+priv fn send(method: http.Method, path: str, body: str) -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.new(method, path).body_json(body))
+}
+
+priv fn status_of_post(body: str) -> u16 needs { http.App } { send(.Post, "/tasks", body).status }
+
+priv fn status_of_patch(body: str) -> u16 needs { http.App } { send(.Patch, "/tasks/1", body).status }
+
+/// The ids `GET /tasks` answers with, joined by spaces, and the total from its header.
+priv fn listed(query: str) -> str needs { http.App } fails { std.json.Bad, std.Malformed } {
+    let answer = http.call_req(http.TestReq.get("/tasks?$query"))
+    if answer.status != 200 { return "status ${answer.status}" }
+    let tasks = answer.json<Vec<Task>>()?
+    let ids: Vec<str> = ["${task.id}" for task in tasks]
+    let total = answer.header("X-Total-Count") ?? "none"
+    "${std.text.join(ids, " ")} of $total"
+}
+
+priv fn tags_json(count: u64) -> str {
+    let tags: Vec<str> = ["\"t$i\"" for i in 0..count]
+    std.text.join(tags, ",")
+}
+
+priv fn creating() needs { http.App, std.test.Asserts } fails { std.Malformed } {
+    let plain = send(.Post, "/tasks", "{\"title\":\" a \"}")
+    assert plain.status == 201
+    assert plain.body_text()? == "{\"id\":1,\"title\":\"a\",\"done\":false,\"priority\":\"normal\",\"due\":null,\"tags\":[],\"created\":\"1970-01-01T00:00:00Z\",\"updated\":\"1970-01-01T00:00:00Z\"}"
+    let nulls = send(.Post, "/tasks", "{\"title\":\"a\",\"priority\":null,\"due\":null,\"tags\":null}")
+    assert nulls.status == 201
+    let full = send(.Post, "/tasks", "{\"title\":\"b\",\"priority\":\"high\",\"due\":\"2028-02-29\",\"tags\":[\" Home \",\"home\",\" \",\"\",\"ÀB\"]}")
+    assert full.status == 201
+    let text = full.body_text()?
+    assert text.contains("\"priority\":\"high\",\"due\":\"2028-02-29\",\"tags\":[\"home\",\"Àb\"]")
+    for priority in ["\"urgent\"", "\"High\"", "\"\"", "1"] {
+        assert status_of_post("{\"title\":\"a\",\"priority\":$priority}") == 422
+    }
+    for due in ["\"\"", "\"2027-02-29\"", "\"2026-13-01\"", "\"2026-1-1\"", "\"2026-01-01T00:00:00Z\"", "\" 2026-01-01\"", "5"] {
+        assert status_of_post("{\"title\":\"a\",\"due\":$due}") == 422
+    }
+    assert status_of_post("{\"title\":\"a\",\"tags\":\"home\"}") == 422
+    assert status_of_post("{\"title\":\"a\",\"tags\":[1]}") == 422
+    // Blank and repeated tags do not count towards the limit, and é is one character.
+    assert status_of_post("{\"title\":\"a\",\"tags\":[${tags_json(10)},\"T0\",\" \"]}") == 201
+    assert status_of_post("{\"title\":\"a\",\"tags\":[${tags_json(11)}]}") == 422
+    let longest = std.text.repeat("é", 30)
+    assert status_of_post("{\"title\":\"a\",\"tags\":[\" $longest \"]}") == 201
+    assert status_of_post("{\"title\":\"a\",\"tags\":[\"${longest}x\"]}") == 422
+    assert http.call_req(http.TestReq.get("/tasks")).header("X-Total-Count") == .Some("5")
+}
+
+priv fn changing() needs { http.App, std.sys.Clock.TestControl, std.test.Asserts } fails { std.json.Bad, std.Malformed } {
+    let made = send(.Post, "/tasks", "{\"title\":\"a\",\"due\":\"2026-01-01\",\"tags\":[\"x\"]}").json<Task>()?
+    std.sys.Clock.Test.advance(std.time.millis(1_798_629_621_999))
+    let at = "2026-12-30T11:20:21Z"
+    for same in ["{}", "{\"title\":null,\"done\":null,\"priority\":null,\"due\":null,\"tags\":null}"] {
+        let answer = send(.Patch, "/tasks/1", same)
+        assert answer.status == 200
+        assert answer.json<Task>()? == Task { updated: at.clone(), ..made.clone() }
+    }
+    let all = send(.Patch, "/tasks/1", "{\"title\":\" b \",\"done\":true,\"priority\":\"low\",\"due\":\"2026-03-04\",\"tags\":[\"Y\",\"y\"]}")
+    let changed = Task {
+        id: 1, title: "b", done: true, priority: .Low, due: .Some("2026-03-04"), tags: ["y"],
+        created: "1970-01-01T00:00:00Z", updated: at,
+    }
+    assert all.json<Task>()? == changed
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    for bad in [
+        "{\"title\":\" \"}", "{\"priority\":\"urgent\"}", "{\"due\":\"2026-02-30\"}", "{\"due\":\" \"}",
+        "{\"tags\":[${tags_json(11)}]}", "{\"tags\":[\"${std.text.repeat("a", 31)}\"]}", "{\"done\":\"yes\"}",
+        "{\"title\":\"c\",\"due\":\"soon\"}",
+    ] {
+        assert status_of_patch(bad) == 422
+    }
+    // A refused change leaves the task as it was, `updated` included.
+    let kept = http.call_req(http.TestReq.get("/tasks/1"))
+    assert kept.json<Task>()? == changed
+    let cleared = send(.Patch, "/tasks/1", "{\"due\":\"\",\"tags\":[]}").json<Task>()?
+    assert cleared == Task { due: .None, tags: [], updated: "2026-12-30T11:20:22Z", ..changed }
+}
+
+/// Tasks 1 to 5, one second apart. Task 1 is done and was updated last.
+priv fn seed() needs { http.App, std.sys.Clock.TestControl, std.test.Asserts } {
+    for body in [
+        "{\"title\":\"Buy milk\",\"priority\":\"high\",\"due\":\"2026-02-01\",\"tags\":[\"home\",\"shop\"]}",
+        "{\"title\":\"call home\"}",
+        "{\"title\":\"buy bread\",\"priority\":\"low\",\"due\":\"2026-01-15\",\"tags\":[\"shop\"]}",
+        "{\"title\":\"Água 100%\",\"priority\":\"high\"}",
+        "{\"title\":\"call home\",\"priority\":\"low\",\"due\":\"2026-02-01\",\"tags\":[\"home\"]}",
+    ] {
+        assert status_of_post(body) == 201
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+    }
+    assert status_of_patch("{\"done\":true}") == 200
+}
+
+priv fn filtering() needs { http.App, std.sys.Clock.TestControl, std.test.Asserts } fails { std.json.Bad, std.Malformed } {
+    assert listed("")? == " of 0"
+    seed()
+    assert listed("")? == "1 2 3 4 5 of 5"
+    assert listed("done=true")? == "1 of 1"
+    assert listed("done=false")? == "2 3 4 5 of 4"
+    assert listed("priority=high")? == "1 4 of 2"
+    assert listed("priority=normal")? == "2 of 1"
+    assert listed("tag=home")? == "1 5 of 2"
+    assert listed("tag=%20HOME")? == "1 5 of 2"
+    assert listed("tag=hom")? == " of 0"
+    assert listed("q=BUY")? == "1 3 of 2"
+    assert listed("q=l+h")? == "2 5 of 2"
+    assert listed("q=100%25")? == "4 of 1"
+    assert listed("q=%C3%A1gua")? == " of 0"
+    assert listed("q=")? == "1 2 3 4 5 of 5"
+    assert listed("tag=shop&q=buy&priority=low&done=false")? == "3 of 1"
+}
+
+priv fn sorting() needs { http.App, std.sys.Clock.TestControl, std.test.Asserts } fails { std.json.Bad, std.Malformed } {
+    seed()
+    assert listed("sort=id&order=asc")? == "1 2 3 4 5 of 5"
+    assert listed("order=desc")? == "5 4 3 2 1 of 5"
+    assert listed("sort=title")? == "1 3 2 5 4 of 5"
+    assert listed("sort=title&order=desc")? == "4 2 5 3 1 of 5"
+    assert listed("sort=priority")? == "3 5 2 1 4 of 5"
+    assert listed("sort=priority&order=desc")? == "1 4 2 3 5 of 5"
+    assert listed("sort=due")? == "3 1 5 2 4 of 5"
+    assert listed("sort=due&order=desc")? == "1 5 3 2 4 of 5"
+    assert listed("sort=created")? == "1 2 3 4 5 of 5"
+    assert listed("sort=created&order=desc")? == "5 4 3 2 1 of 5"
+    assert listed("sort=updated")? == "2 3 4 5 1 of 5"
+    assert listed("sort=updated&order=desc")? == "1 5 4 3 2 of 5"
+}
+
+priv fn paging() needs { http.App, std.sys.Clock.TestControl, std.test.Asserts } fails { std.json.Bad, std.Malformed } {
+    seed()
+    assert listed("limit=2")? == "1 2 of 5"
+    assert listed("limit=2&offset=4")? == "5 of 5"
+    assert listed("offset=3")? == "4 5 of 5"
+    assert listed("offset=0&limit=100")? == "1 2 3 4 5 of 5"
+    assert listed("offset=5")? == " of 5"
+    assert listed("offset=18446744073709551615&limit=1")? == " of 5"
+    assert listed("sort=due&order=desc&done=false&limit=1&offset=1")? == "3 of 4"
+    for bad in [
+        "done=maybe", "priority=urgent", "priority=High", "priority=", "tag=", "tag=%20", "tag=${std.text.repeat("a", 31)}",
+        "sort=color", "sort=Id", "order=up", "limit=0", "limit=101", "limit=-1", "limit=x", "offset=-1", "offset=x",
+        "offset=18446744073709551616", "sort=id&sort=due", "q=%FF",
+    ] {
+        assert listed(bad)? == "status 400"
+    }
+}
+
+test "creating, in memory" {
+    provide { std.sys.Clock.Test, TaskStore.Memory, Tasks.Live, Tasks.Http.App } { creating()? }
+}
+
+test "creating, on disk" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Null, TaskStore.Disk("/data"), Tasks.Live, Tasks.Http.App } { creating()? }
+}
+
+test "changing, in memory" {
+    provide { std.sys.Clock.Test, TaskStore.Memory, Tasks.Live, Tasks.Http.App } { changing()? }
+}
+
+test "changing, on disk" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Null, TaskStore.Disk("/data"), Tasks.Live, Tasks.Http.App } { changing()? }
+}
+
+test "filtering, in memory" {
+    provide { std.sys.Clock.Test, TaskStore.Memory, Tasks.Live, Tasks.Http.App } { filtering()? }
+}
+
+test "filtering, on disk" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Null, TaskStore.Disk("/data"), Tasks.Live, Tasks.Http.App } { filtering()? }
+}
+
+test "sorting, in memory" {
+    provide { std.sys.Clock.Test, TaskStore.Memory, Tasks.Live, Tasks.Http.App } { sorting()? }
+}
+
+test "sorting, on disk" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Null, TaskStore.Disk("/data"), Tasks.Live, Tasks.Http.App } { sorting()? }
+}
+
+test "paging, in memory" {
+    provide { std.sys.Clock.Test, TaskStore.Memory, Tasks.Live, Tasks.Http.App } { paging()? }
+}
+
+test "paging, on disk" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Null, TaskStore.Disk("/data"), Tasks.Live, Tasks.Http.App } { paging()? }
+}

@@ -1,0 +1,18 @@
+/// Checks how the web page is served and that it keeps its promises. Its script needs a browser.
+namespace blood_api_demo
+
+test "the web page is served and may only talk to this server" {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App } {
+        let page = http.call_req(http.TestReq.get("/app"))
+        assert page.status == 200
+        assert page.header("Content-Type") == .Some("text/html; charset=utf-8")
+        assert page.header("Content-Security-Policy") == .Some(PAGE_POLICY)
+        assert page.body_text()? == PAGE_HTML
+    }
+}
+
+test "the web page needs no other server and never writes HTML" {
+    for banned in ["http://", "https://", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "localStorage"] {
+        assert !std.text.contains(PAGE_HTML, banned)
+    }
+}

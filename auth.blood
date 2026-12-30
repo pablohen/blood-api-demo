@@ -1,0 +1,39 @@
+/// The API key: when one is set, only requests that carry it may change tasks.
+namespace blood_api_demo
+
+/// Reads an `API_KEY` value; an empty one means no key. Fails if it holds anything but visible
+/// ASCII, because no bearer token could ever match it.
+pub fn parse_api_key(raw: std.bytes.Bytes) -> Option<std.Redacted<str>> fails { std.Malformed } {
+    for i in 0..raw.len() {
+        let byte = raw.byte(i)
+        if byte < '!' || byte > '~' { fail std.Malformed { at: i } }
+    }
+    if raw.len() == 0 { return .None }
+    .Some(std.Redacted.new(raw.to_str()?))
+}
+
+/// Goes by the matched route's own template, so that no spelling of a path gets around the check.
+priv fn changes_tasks(req: http.Request) -> bool {
+    let method = req.method()
+    if method != .Post && method != .Patch && method != .Delete { return false }
+    let path: str = match req.route_pattern() {
+        .Some(pattern) => pattern.to_owned(),
+        .None => std.bytes.to_str(req.path()) ?? "",
+    }
+    path == "/tasks" || path.starts_with("/tasks/")
+}
+
+/// Answers 401 to a request that would change tasks without the key. A `key` of `.None` lets
+/// everything through.
+pub layer ApiKeyGuard(move key: Option<std.Redacted<str>>): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if key is .Some(secret) && changes_tasks(req) && !secret.eq_str(req.bearer() ?? "") {
+            return http.Response.status_problem(401).with_header("WWW-Authenticate", "Bearer")
+        }
+        http.App.handle(mut req)
+    }
+}

@@ -1,0 +1,203 @@
+/// Where tasks are kept: on disk for the server, in memory for tests.
+namespace blood_api_demo
+
+/// The store could not read or write. The layer that fails logs the cause.
+@derive(Copy, Eq, Show)
+pub struct StoreError {}
+
+/// Each operation is atomic, also when requests arrive at the same time. `Tasks.Live` checks and
+/// cleans what it passes in; `now` is the time to record.
+pub service TaskStore {
+    /// The tasks `select` picks for this query.
+    fn list(query: Task.Query) -> Task.Page fails { StoreError }
+    fn find(id: u64) -> Option<Task> fails { StoreError }
+    /// Adds a task under a new id. An id is never used twice.
+    fn insert(draft: Task.Draft, now: str) -> Task fails { StoreError }
+    /// Changes the given fields. `.None` if there is no such task.
+    fn change(id: u64, patch: Task.Patch, now: str) -> Option<Task> fails { StoreError }
+    /// Answers whether there was a task to remove.
+    fn remove(id: u64) -> bool fails { StoreError }
+}
+
+priv fn new_task(id: u64, draft: Task.Draft, now: str) -> Task {
+    Task {
+        id,
+        title: draft.title.clone(),
+        done: false,
+        priority: draft.priority ?? .Normal,
+        due: draft.due.clone(),
+        tags: draft.tags.clone() ?? [],
+        created: now.clone(),
+        updated: now.clone(),
+    }
+}
+
+priv fn apply(mut task: Task, patch: Task.Patch, now: str) {
+    if patch.title is .Some(title) { task.title = title.clone() }
+    if patch.done is .Some(done) { task.done = done }
+    if patch.priority is .Some(priority) { task.priority = priority }
+    if patch.due is .Some(due) { task.due = if due.len() == 0 { .None } else { .Some(due.clone()) } }
+    if patch.tags is .Some(tags) { task.tags = tags.clone() }
+    task.updated = now.clone()
+}
+
+// ── In memory ───────────────────────────────────────────────────────────────
+
+priv struct Rows {
+    next_id: u64,
+    tasks: Vec<Task>,
+}
+
+pub layer TaskStore.Memory: TaskStore {
+    let rows: std.sync.Shared<std.sync.Mutex<Rows>> =
+        std.sync.Shared.new_mutex<Rows>(Rows { next_id: 1, tasks: [] })
+
+    fn list(query: Task.Query) -> Task.Page {
+        select(std.sync.Shared.with_mutex(rows, { r => r.tasks.clone() }), query)
+    }
+
+    fn find(id: u64) -> Option<Task> {
+        std.sync.Shared.with_mutex(rows, { r => r.tasks.find({ t => t.id == id }) })
+    }
+
+    fn insert(draft: Task.Draft, now: str) -> Task {
+        std.sync.Shared.with_mutex(rows, { mut r =>
+            let made = new_task(r.next_id, draft, now)
+            r.next_id += 1
+            r.tasks.push(made.clone())
+            made
+        })
+    }
+
+    fn change(id: u64, patch: Task.Patch, now: str) -> Option<Task> {
+        std.sync.Shared.with_mutex(rows, { mut r =>
+            match r.tasks.find_index({ t => t.id == id }) {
+                .Some(i) => {
+                    apply(mut r.tasks[i], patch, now)
+                    .Some(r.tasks[i].clone())
+                },
+                .None => .None,
+            }
+        })
+    }
+
+    fn remove(id: u64) -> bool {
+        std.sync.Shared.with_mutex(rows, { mut r =>
+            let before = r.tasks.len()
+            r.tasks.retain({ t => t.id != id })
+            r.tasks.len() < before
+        })
+    }
+}
+
+// ── On disk ─────────────────────────────────────────────────────────────────
+
+priv const TASK_PREFIX: str = "task/"
+priv const NEXT_ID_KEY: str = "meta/next_id"
+
+/// `task/` and the id with leading zeros, so that key order is id order.
+priv fn task_key(id: u64) -> str {
+    let digits = "$id"
+    let key = TASK_PREFIX.clone()
+    for _ in digits.len()..20 { key.push("0") }
+    key.push(digits)
+    key
+}
+
+priv fn decode_row<T: std.Json>(bytes: [u8]) -> T fails { kv.Error } {
+    try { std.json.decode<T>(std.bytes.to_str(bytes)?)? } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => fail kv.Error.Corrupt
+    }
+}
+
+priv fn load(mut db: kv.KvDb, id: u64) -> Option<Task> needs { std.sys.Fs } fails { kv.Error } {
+    match db.get(task_key(id))? {
+        .Some(bytes) => .Some(decode_row<Task>(bytes)?),
+        .None => .None,
+    }
+}
+
+priv fn load_all(db: kv.KvDb) -> Vec<Task> needs { std.sys.Fs } fails { kv.Error } {
+    let tasks: Vec<Task> = []
+    for entry in db.scan_prefix(TASK_PREFIX)? {
+        tasks.push(decode_row<Task>(entry.value)?)
+    }
+    tasks
+}
+
+priv fn insert_row(mut db: kv.KvDb, draft: Task.Draft, now: str) -> Task needs { std.sys.Fs } fails { kv.Error } {
+    let id: u64 = match db.get(NEXT_ID_KEY)? {
+        .Some(bytes) => decode_row<u64>(bytes)?,
+        .None => 1,
+    }
+    let made = new_task(id, draft, now)
+    // One batch: after a crash, either both the task and the next id are there or neither is.
+    let batch = kv.WriteBatch.new()
+    batch.put(task_key(id), std.json.encode<Task>(made))
+    batch.put(NEXT_ID_KEY, std.json.encode<u64>(id + 1))
+    db.write_batch(batch)?
+    made
+}
+
+priv fn change_row(mut db: kv.KvDb, id: u64, patch: Task.Patch, now: str) -> Option<Task> needs { std.sys.Fs } fails { kv.Error } {
+    match move load(mut db, id)? {
+        .Some(task) => {
+            apply(mut task, patch, now)
+            db.put(task_key(id), std.json.encode<Task>(task))?
+            .Some(task)
+        },
+        .None => .None,
+    }
+}
+
+priv fn remove_row(mut db: kv.KvDb, id: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let key = task_key(id)
+    if !db.contains(key)? { return false }
+    db.delete(key)?
+    true
+}
+
+priv fn log_failure(what: str, why: kv.Error) -> StoreError needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("store: cannot $what: $why")
+    if why is .Poisoned {
+        std.sys.Stdio.eprintln("store: an earlier write failed, so changes are refused until the server is restarted")
+    }
+    StoreError {}
+}
+
+priv fn open_db(dir: str) -> std.sync.Mutex<kv.KvDb> needs { std.sys.Fs } fails { kv.Error } {
+    // 0 keeps long titles out of blob files, which `kv` only cleans up when asked to.
+    std.sync.Mutex.new(kv.KvDb.open_with(dir, kv.Config { blob_threshold: 0 })?)
+}
+
+priv fn close_db(move db: std.sync.Mutex<kv.KvDb>) needs { std.sys.Fs } {
+    kv.KvDb.close_quiet(std.sync.Mutex.into_inner(move db))
+}
+
+/// Keeps tasks in the folder `dir`, which it creates. A write is on disk before it is answered.
+/// Only one server can have a folder open: a second one fails with `kv.Error.Locked`.
+pub layer TaskStore.Disk(dir: str): TaskStore needs { std.sys.Fs, std.sys.Stdio } fails { kv.Error } {
+    let db: std.sync.Mutex<kv.KvDb> = open_db(dir)?
+    defer close_db(move db)
+
+    fn list(query: Task.Query) -> Task.Page fails { StoreError } {
+        let tasks = try { db.with({ mut d => load_all(d)? }) } catch { e => fail log_failure("list tasks", e) }
+        select(tasks, query)
+    }
+
+    fn find(id: u64) -> Option<Task> fails { StoreError } {
+        try { db.with({ mut d => load(mut d, id)? }) } catch { e => fail log_failure("read task $id", e) }
+    }
+
+    fn insert(draft: Task.Draft, now: str) -> Task fails { StoreError } {
+        try { db.with({ mut d => insert_row(mut d, draft, now)? }) } catch { e => fail log_failure("add a task", e) }
+    }
+
+    fn change(id: u64, patch: Task.Patch, now: str) -> Option<Task> fails { StoreError } {
+        try { db.with({ mut d => change_row(mut d, id, patch, now)? }) } catch { e => fail log_failure("change task $id", e) }
+    }
+
+    fn remove(id: u64) -> bool fails { StoreError } {
+        try { db.with({ mut d => remove_row(mut d, id)? }) } catch { e => fail log_failure("remove task $id", e) }
+    }
+}

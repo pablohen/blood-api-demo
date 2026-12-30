@@ -1,0 +1,111 @@
+/// The API key check and the request log, as wrappers around the generated router.
+namespace blood_api_demo
+
+const TEST_KEY: str = "test-key"
+
+priv fn test_key() -> Option<std.Redacted<str>> { .Some(std.Redacted.new(TEST_KEY.clone())) }
+
+test "with a key, exactly the routes that change tasks need it" {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App, ApiKeyGuard(test_key()) } {
+        for ep in Tasks.Http.contract().endpoints {
+            let target = std.text.replace(ep.path, "{id}", "1")
+            let bare = http.call_req(http.TestReq.new(ep.method, target))
+            assert (bare.status == 401) == (ep.method != .Get)
+            let allowed = http.call_req(http.TestReq.new(ep.method, target).bearer(TEST_KEY))
+            assert allowed.status != 401
+        }
+    }
+}
+
+test "a refusal is a problem document and changes nothing" {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App, ApiKeyGuard(test_key()) } {
+        let add = http.TestReq.post("/tasks").body_json("{\"title\":\"a\"}")
+        let refused = http.call_req(add)
+        assert refused.status == 401
+        assert refused.header("WWW-Authenticate") == .Some("Bearer")
+        assert refused.content_type() == .Some("application/problem+json")
+        assert Tasks.list(Task.Query {})?.body.len() == 0
+        assert http.call_req(add.bearer(TEST_KEY)).status == 201
+    }
+}
+
+test "only the exact key is accepted" {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App, ApiKeyGuard(test_key()) } {
+        for value in ["", "Bearer", "Bearer ", "Bearer test-ke", "Bearer test-keys", "Bearer TEST-KEY", "Basic test-key", "test-key"] {
+            assert http.call_req(http.TestReq.delete("/tasks/1").header("Authorization", value)).status == 401
+        }
+        assert http.call_req(http.TestReq.delete("/tasks/1").header("authorization", "bearer test-key")).status == 404
+    }
+}
+
+test "paths without a route need the key too, if under /tasks" {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App, ApiKeyGuard(test_key()) } {
+        assert http.call_req(http.TestReq.delete("/tasks")).status == 401
+        assert http.call_req(http.TestReq.delete("/tasks").bearer(TEST_KEY)).status == 405
+        assert http.call_req(http.TestReq.post("/tasksy")).status == 404
+    }
+}
+
+test "no spelling of a path gets around the key" {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App, ApiKeyGuard(test_key()) } {
+        let made = Tasks.add(Task.Draft { title: "a" })?
+        for target in [
+            "/tasks/1?x=1", "/tasks/1/", "/tasks/%31", "/%74asks/1", "/tasks%2f1", "/TASKS/1", "//tasks/1",
+            "/./tasks/1", "/x/../tasks/1", "http://localhost/tasks/1",
+        ] {
+            assert http.call_req(http.TestReq.delete(target)).status >= 400
+        }
+        assert Tasks.get(1)? == made
+    }
+}
+
+test "without a key, everything is open" {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App, ApiKeyGuard(.None) } {
+        assert http.call_req(http.TestReq.post("/tasks").body_json("{\"title\":\"a\"}")).status == 201
+    }
+}
+
+priv fn key_bytes(text: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }
+
+test "API_KEY values" {
+    assert parse_api_key(key_bytes(""))? is .None
+    assert parse_api_key(key_bytes("a-~!9"))? is .Some(_)
+    for bad in ["a b", " ", "a\n", "caf\u{e9}"] {
+        assert (try parse_api_key(key_bytes(bad))) is .Err(_)
+    }
+}
+
+test "the OpenAPI document says which operations need the key" {
+    let doc = std.json.Value.parse(OPENAPI_JSON)?
+    let scheme = doc.get("components")?.get("securitySchemes")?.get("apiKey")?
+    assert scheme.get("type")?.as_str() == .Some("http") && scheme.get("scheme")?.as_str() == .Some("bearer")
+    for ep in Tasks.Http.contract().endpoints {
+        if (try doc.get("paths")?.get(ep.path)) is .Ok(path) {
+            let operation = path.get(std.text.lower(ep.method.name()))?
+            let writes = ep.method != .Get
+            assert (operation.get_view("security") is .Some(_)) == writes
+            assert (operation.get("responses")?.get_view("401") is .Some(_)) == writes
+        }
+    }
+}
+
+test "each request is one log line, without its query or key" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Stdio.Capture, TaskStore.Memory, Tasks.Live, Tasks.Http.App,
+        ApiKeyGuard(test_key()), RequestLog,
+    } {
+        let _ = http.call_req(http.TestReq.get("/tasks?q=private"))
+        let _ = http.call_req(http.TestReq.post("/tasks").bearer("wrong-key"))
+        let _ = http.call_req(http.TestReq.post("/tasks").bearer(TEST_KEY).body_json("{bad"))
+        let _ = http.call_req(http.TestReq.put("/tasks/1"))
+        let _ = http.call_req(http.TestReq.get("/%0aGET%20/x"))
+        assert std.sys.Stdio.Capture.stderr_text()? == "GET /tasks 200 0.000ms\nPOST /tasks 401 0.000ms\nPOST /tasks 422 0.000ms\nPUT /tasks/1 405 0.000ms\nGET /%0aGET%20/x 404 0.000ms\n"
+    }
+}
+
+test "a path cannot forge a log line" {
+    let hostile: [u8] = b"/a\r\nGET /b 200\x1b[2J\x7f\x9b\xc3\xa9"
+    assert request_line(.Get, hostile, 404, 1_234_567) == "GET /a%0D%0AGET%20/b%20200%1B[2J%7F%9B%C3%A9 404 1.234ms"
+    let long: Vec<u8> = ['a' for _ in 0..5000]
+    assert request_line(.Get, long, 404, 50_000).len() == "GET ... 404 0.050ms".len() + 200
+}

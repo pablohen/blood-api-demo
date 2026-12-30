@@ -1,0 +1,33 @@
+/// Requests as a browser sends them for its own page, for another website, and after DNS rebinding.
+namespace blood_api_demo
+
+priv fn post(host: str, origin: str) -> u16 needs { http.Exchange } {
+    let req = http.TestReq.post("/tasks").body_text("{\"title\":\"a\"}").host(host)
+    if origin.len() > 0 { req = req.header("Origin", origin) }
+    http.call_exchange(req).status
+}
+
+test "only this machine's own pages and tools get through" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Null, http.SseHub.Memory(HUB_CONFIG), TaskStore.Memory,
+        Tasks.Live, Tasks.Http.App, http.Exchange.FromApp, Tasks.WithEvents,
+    } {
+        assert post("localhost:8080", "") == 201
+        assert post("localhost:8080", "http://localhost:8080") == 201
+        assert post("127.0.0.1:8080", "http://127.0.0.1:8080") == 201
+        assert post("[::1]:8080", "http://[::1]:8080") == 201
+        assert post("LOCALHOST", "http://localhost") == 201
+
+        for origin in ["http://evil.com", "null", "http://localhost:3000", "https://localhost:8080", "http://localhost:8080.evil.com"] {
+            assert post("localhost:8080", origin) == 403
+            assert http.call_exchange(http.TestReq.patch("/tasks/1").body_json("{\"done\":true}").header("Origin", origin)).status == 403
+            assert http.call_exchange(http.TestReq.delete("/tasks/1").header("Origin", origin)).status == 403
+        }
+        for host in ["evil.com:8080", "localhost.evil.com:8080", "127.0.0.1.evil.com", "localhostevil.com"] {
+            assert post(host, "http://$host") == 403
+            assert http.call_exchange(http.TestReq.get("/tasks").host(host)).status == 403
+            assert http.call_exchange(http.TestReq.get(EVENTS_PATH).host(host)).status == 403
+        }
+        assert http.call_exchange(http.TestReq.get("/tasks").header("Origin", "http://evil.com")).status == 200
+    }
+}

@@ -1,0 +1,108 @@
+/// Runs the command-line client against the API in memory, and against a stub where the answer matters.
+namespace blood_api_demo.client
+
+/// The exit code a refused command line ends with, or 0 if it was read.
+priv fn refusal(words: Vec<str>) -> u8 {
+    match try cli.parse<Command>(words) {
+        .Ok(_) => 0,
+        .Err(usage) => usage.code,
+    }
+}
+
+test "every flag is read" {
+    let list = cli.parse<Command>(["list", "--no-done", "--priority", "high", "--tag", "home", "--q", "milk",
+        "--sort", "due", "--order", "desc", "--limit", "5"])?
+    assert list == Command.List {
+        done: .Some(false), priority: .Some(.High), tag: .Some("home"), q: .Some("milk"),
+        sort: .Due, order: .Desc, limit: .Some(5),
+    }
+    assert cli.parse<Command>(["list"])? == Command.List {
+        done: .None, priority: .None, tag: .None, q: .None, sort: .Id, order: .Asc, limit: .None,
+    }
+    assert cli.parse<Command>(["add", "buy milk", "--due", "2027-01-15", "--tag", "a", "--tag=b"])? == Command.Add {
+        title: "buy milk", priority: .None, due: .Some("2027-01-15"), tag: ["a", "b"],
+    }
+    assert cli.parse<Command>(["edit", "3", "--due", ""])? == Command.Edit {
+        id: 3, title: .None, priority: .None, due: .Some(""), tag: [],
+    }
+    assert cli.parse<Command>(["add", "--", "-5 degrees"])? is Command.Add { title: "-5 degrees", .. }
+    assert cli.parse<Command>(["done", "7"])? == Command.Done { id: 7 }
+    assert cli.parse<Command>(["rm", "7"])? == Command.Rm { id: 7 }
+    assert cli.parse<Command>(["help"])? == Command.Help
+}
+
+test "bad usage exits with 2" {
+    let lines = ["", "nope", "add", "add a b", "add a --nope", "add a --priority urgent", "done", "done x", "done -1",
+        "rm 1 2", "list --limit many", "list --sort size", "list --done maybe"]
+    for line in lines { assert refusal(line.split(" ")) == 2 }
+    assert refusal([]) == 2
+    assert refusal(["--help"]) == 0
+}
+
+/// Runs one command line without a key and answers its exit code.
+priv fn exec(words: Vec<str>) -> u8 needs { http.Call, std.sys.Stdio } fails { cli.Usage } {
+    run(cli.parse<Command>(words)?, "http://local")
+}
+
+test "commands change and show the tasks" {
+    provide {
+        std.sys.Clock.Fixed, blood_api_demo.TaskStore.Memory, blood_api_demo.Tasks.Live,
+        blood_api_demo.Tasks.Http.App, http.Call.Loopback, std.sys.Stdio.Capture,
+    } {
+        assert exec(["add", "buy milk", "--priority", "high", "--due", "2027-01-15", "--tag", "home", "--tag", "shop"])? == 0
+        assert exec(["add", "call"])? == 0
+        assert exec(["done", "2"])? == 0
+        assert exec(["edit", "2", "--title", "call home", "--tag", "x"])? == 0
+        assert exec(["edit", "2", "--tag", ""])? == 0
+        std.sys.Stdio.Capture.clear_stdout()
+        assert exec(["list"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == std.text.join([
+            "ID  DONE  PRIORITY  DUE         TAGS       TITLE",
+            "1   no    high      2027-01-15  home,shop  buy milk",
+            "2   yes   normal    -           -          call home",
+            "",
+        ], "\n")
+        assert exec(["rm", "1"])? == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert exec(["rm", "1"])? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "tasks: the server answered 404 Not Found: there is no such task\n"
+        assert exec(["add", " "])? == 1
+        assert exec(["list", "--limit", "0"])? == 1
+        assert exec(["edit", "2"])? == 2
+    }
+}
+
+test "the table is safe to print and lines up with wide characters" {
+    let task = blood_api_demo.Task {
+        id: 1, title: "\u{1b}[31mred\u{9b}\n\u{202e}x", done: false, priority: .Low, due: .None,
+        tags: ["日本", "a\u{7}"], created: "", updated: "",
+    }
+    let plain = blood_api_demo.Task { title: "y", tags: ["abcdefg"], ..task.clone() }
+    assert task_table([task, plain]) == std.text.join([
+        "ID  DONE  PRIORITY  DUE  TAGS     TITLE",
+        "1   no    low       -    日本,a   [31mredx",
+        "1   no    low       -    abcdefg  y",
+        "",
+    ], "\n")
+}
+
+test "the key goes to the server, and only if there is one" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        http.ClientStubCtrl.on_get("/tasks", 200, "[]")
+        assert run_with_key(cli.parse<Command>(["list"])?, "http://local", "") == 0
+        assert run_with_key(cli.parse<Command>(["list"])?, "http://local", "secret") == 0
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("Authorization") is .None
+        assert sent[1].headers.get("Authorization") == .Some("Bearer secret")
+        assert run_with_key(cli.parse<Command>(["list"])?, "http://local", "a\nb") == 2
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("a\nb")
+    }
+}
+
+test "a refusal is told in the server's words if it gives any" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture } {
+        http.ClientStubCtrl.on_get("/tasks", 400, r#"{"status":400,"detail":"bad \u001b[2Jquery"}"#)
+        assert run_with_key(cli.parse<Command>(["list"])?, "http://local", "") == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "tasks: the server answered 400 Bad Request: bad [2Jquery\n"
+    }
+}

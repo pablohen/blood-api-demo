@@ -1,0 +1,85 @@
+/// Both stores behave the same, and the one on disk keeps its tasks across restarts.
+/// `MemFs` stands in for the real disk; leaving a `provide` block closes the store.
+namespace blood_api_demo
+
+priv const EARLY: str = "2026-01-01T00:00:00Z"
+priv const LATE: str = "2026-01-02T00:00:00Z"
+
+priv fn exercise() needs { TaskStore, std.test.Asserts } fails { StoreError } {
+    let a = TaskStore.insert(Task.Draft { title: "a" }, EARLY)?
+    assert a == Task {
+        id: 1, title: "a", done: false, priority: .Normal, due: .None, tags: [], created: EARLY, updated: EARLY,
+    }
+    let b = TaskStore.insert(Task.Draft { title: "b", priority: .Some(.High), due: .Some("2026-02-01"), tags: .Some(["x"]) }, EARLY)?
+    assert b.priority == .High && b.due == .Some("2026-02-01") && b.tags == ["x"]
+    let changed = Task { title: "B", done: true, updated: LATE, ..b }
+    assert TaskStore.change(2, Task.Patch { title: .Some("B"), done: .Some(true) }, LATE)? == .Some(changed.clone())
+    assert TaskStore.find(2)? == .Some(changed.clone())
+    assert TaskStore.find(9)? == .None
+    assert TaskStore.change(9, Task.Patch { done: .Some(true) }, LATE)? == .None
+    assert TaskStore.list(Task.Query {})? == Task.Page { tasks: [a, changed.clone()], total: 2 }
+    assert TaskStore.list(Task.Query { done: .Some(true) })? == Task.Page { tasks: [changed], total: 1 }
+    let cleared = TaskStore.change(2, Task.Patch { done: .Some(false), due: .Some(""), tags: .Some([]) }, LATE)?
+    assert cleared is .Some(task) && !task.done && task.due == .None && task.tags.len() == 0
+    assert TaskStore.remove(2)?
+    assert !TaskStore.remove(2)?
+    assert TaskStore.insert(Task.Draft { title: "c" }, LATE)?.id == 3
+    assert TaskStore.list(Task.Query {})?.total == 2
+}
+
+test "the memory store works" {
+    provide { TaskStore.Memory } { exercise()? }
+}
+
+test "the disk store works" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, TaskStore.Disk("/data") } { exercise()? }
+}
+
+test "tasks survive a restart, and so does the next id" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let kept: Vec<Task> = []
+        provide { TaskStore.Disk("/data") } {
+            let draft = Task.Draft {
+                title: "café ☕ \"quoted\"", priority: .Some(.Low), due: .Some("2028-02-29"), tags: .Some(["ação", "b"]),
+            }
+            let _ = TaskStore.insert(draft, EARLY)?
+            let _ = TaskStore.insert(Task.Draft { title: "b" }, EARLY)?
+            let _ = TaskStore.change(1, Task.Patch { done: .Some(true) }, LATE)?
+            assert TaskStore.remove(2)?
+            kept = TaskStore.list(Task.Query {})?.tasks
+        }
+        provide { TaskStore.Disk("/data") } {
+            assert kept.len() == 1 && kept[0].done
+            assert TaskStore.list(Task.Query {})?.tasks == kept
+            assert TaskStore.insert(Task.Draft { title: "c" }, LATE)?.id == 3
+        }
+    }
+}
+
+test "tasks are listed in id order past 9" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, TaskStore.Disk("/data") } {
+        for _ in 0..12 { let _ = TaskStore.insert(Task.Draft { title: "t" }, EARLY)? }
+        let tasks = TaskStore.list(Task.Query {})?.tasks
+        for i in 0..12 { assert tasks[i].id == i + 1 }
+    }
+}
+
+priv fn put_raw(dir: str, key: str, value: str) needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open(dir)?
+    defer db.close_quiet()
+    db.put(key, value)?
+}
+
+test "a damaged task answers 500 instead of a wrong task" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        put_raw("/data", task_key(1), "not json")?
+        put_raw("/data", NEXT_ID_KEY, "not json")?
+        provide { TaskStore.Disk("/data"), Tasks.Live, Tasks.Http.App } {
+            assert http.call_req(http.TestReq.get("/tasks/1")).status == 500
+            assert http.call_req(http.TestReq.get("/tasks")).status == 500
+            assert http.call_req(http.TestReq.patch("/tasks/1").body_json("{\"done\":true}")).status == 500
+            assert http.call_req(http.TestReq.post("/tasks").body_json("{\"title\":\"a\"}")).status == 500
+            assert http.call_req(http.TestReq.get("/health")).status == 200
+        }
+    }
+}

@@ -1,0 +1,46 @@
+/// One line on stderr for each request. It never holds the query string or a header, which may
+/// carry secrets.
+namespace blood_api_demo
+
+/// Longer paths are cut off, so that a request cannot flood the log.
+priv const MAX_LOGGED_PATH: u64 = 200
+
+/// Percent-encodes all but visible ASCII, because the path comes from a stranger: it must not be
+/// able to start a new line, add a field or send codes to a terminal.
+priv fn loggable(path: [u8]) -> str {
+    let text = ""
+    for i in 0..std.num.min(path.len, MAX_LOGGED_PATH) {
+        let byte = path[i]
+        if byte >= '!' && byte <= '~' {
+            text.push_byte(byte)
+        } else {
+            text.push("%")
+            std.text.push_hex_u64_upper(mut text, byte.to_u64(), 2)
+        }
+    }
+    if path.len > MAX_LOGGED_PATH { text.push("...") }
+    text
+}
+
+/// For example `GET /tasks 200 0.042ms`.
+pub fn request_line(method: http.Method, path: [u8], status: u16, elapsed_ns: u64) -> str {
+    let us = elapsed_ns / 1000
+    let fraction = std.text.show(us % 1000 + 1000)
+    "${method.name()} ${loggable(path)} $status ${us / 1000}.${fraction[1..]}ms"
+}
+
+/// Must be the outermost wrapper, to also see the answers of the others. The time is that of making
+/// the answer, not of receiving the request or sending the answer.
+pub layer RequestLog: http.App needs { http.App, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let started = std.sys.Clock.now()
+        let response = http.App.handle(mut req)
+        let elapsed = std.sys.Clock.now() - started
+        std.sys.Stdio.eprintln(request_line(req.method(), req.path(), response.status, elapsed))
+        response
+    }
+}

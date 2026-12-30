@@ -1,7 +1,10 @@
-/// Serves the tasks API on 127.0.0.1. `PORT` picks the port (default 8080).
+/// Serves the tasks API on 127.0.0.1. `PORT` picks the port (default 8080) and `DATA_DIR` the folder
+/// tasks are kept in (default `data`, in the folder the server is started from). If `API_KEY` is set
+/// and not empty, changes need it.
 namespace blood_api_demo
 
 const DEFAULT_PORT: u16 = 8080
+const DEFAULT_DATA_DIR: str = "data"
 
 /// Reads a `PORT` value. `.None` if it isn't a number from 1 to 65535.
 pub fn parse_port(text: str) -> Option<u16> {
@@ -9,8 +12,8 @@ pub fn parse_port(text: str) -> Option<u16> {
     if n >= 1 && n <= 65535 { .Some(n.to_u16()) } else { .None }
 }
 
-pub fn main() -> u8 fails { http.RouteConflict } {
-    provide { std.sys.Host, Tasks.Memory, Tasks.Http.App } {
+pub fn main() -> u8 fails { http.RouteConflict, kv.Error } {
+    provide { std.sys.Host } {
         let port: u16 = match std.sys.Env.var("PORT") {
             .Some(text) => match parse_port(text) {
                 .Some(p) => p,
@@ -21,16 +24,47 @@ pub fn main() -> u8 fails { http.RouteConflict } {
             },
             .None => DEFAULT_PORT,
         }
-        std.sys.Stdio.eprintln("starting on http://localhost:${port} (docs at /docs)")
+        let dir = std.sys.Env.var("DATA_DIR") ?? ""
+        if dir.len() == 0 { dir = DEFAULT_DATA_DIR.clone() }
+        // As bytes, because `Env.var` answers `.None` for a value that isn't UTF-8, and that must not
+        // turn the check off. The message leaves out the value, which may be a key with a typo.
+        let key = parse_api_key(std.sys.Env.var_bytes("API_KEY") ?? std.bytes.Bytes.new()) ?? {
+            std.sys.Stdio.eprintln("API_KEY must be visible ASCII characters without spaces")
+            return 2
+        }
         try {
-            http.serve(port)?
-            0
+            // Wrappers go after what they wrap: `RequestLog` is outermost, so it also sees refused requests.
+            provide {
+                http.SseHub.Memory(HUB_CONFIG),
+                TaskStore.Disk(dir),
+                TaskStore.Announced,
+                Tasks.Live,
+                Tasks.Http.App,
+                ApiKeyGuard(move key),
+                RequestLog,
+            } {
+                std.sys.Stdio.eprintln("starting on http://localhost:${port} (tasks at /app, docs at /docs), tasks kept in ${dir}")
+                serve_live(port)?
+                0
+            }
         } catch {
             std.sys.IoError { kind, .. } => {
                 std.sys.Stdio.eprintln("cannot serve on port ${port}: ${kind}")
                 1
             },
-            // Only a mistake in the `Tasks` routes gets here, so let it end the program as is.
+            kv.Error.Locked => {
+                std.sys.Stdio.eprintln("another server is already using the data folder ${dir}")
+                1
+            },
+            kv.Error.Corrupt => {
+                std.sys.Stdio.eprintln("the data folder ${dir} is damaged or is not a task store; none of its files were changed")
+                1
+            },
+            kv.Error.Io => {
+                std.sys.Stdio.eprintln("cannot read or write the data folder ${dir}")
+                1
+            },
+            // Any other store error, or a mistake in the `Tasks` routes: end the program as is.
             _ => ?,
         }
     }

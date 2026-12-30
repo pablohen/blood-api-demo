@@ -2,8 +2,10 @@ Package {
     name: "blood_api_demo"
     version: "0.1.0"
     entry: "blood_api_demo.main"
+    toolchain: "0.0.26"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

@@ -1,0 +1,449 @@
+/// The web page for the tasks, served at `/app`. It uses the same JSON routes as any other client.
+namespace blood_api_demo
+
+/// Lets the page run its own inline code and call this server, and nothing else.
+pub const PAGE_POLICY: str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+/// One document with no other files, so it works offline. Task text is only ever set with
+/// `textContent`: titles and tags come from users and must not become HTML.
+pub const PAGE_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tasks</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --back: #f7f7f5; --panel: #ffffff; --text: #1c1d1f; --quiet: #5a5e65;
+      --rule: #dcdcd8; --edge: #83888f; --accent: #1f5fa8; --on-accent: #ffffff; --bad: #a3261d;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --back: #17181a; --panel: #1f2124; --text: #e8e8e6; --quiet: #a9adb4;
+        --rule: #34373b; --edge: #7b8089; --accent: #8ab8ee; --on-accent: #14202e; --bad: #f2a29b;
+      }
+    }
+    html { scroll-padding-top: 5rem; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; background: var(--back); color: var(--text); font: 1rem/1.5 system-ui, sans-serif; }
+    main { max-width: 46rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+    h1 { margin: 0 0 1rem; font-size: 1.5rem; }
+    h2 { margin: 0; font-size: 1.125rem; }
+    p { margin: 0; }
+    input, select, button { font: inherit; color: inherit; min-height: 2.75rem; border-radius: 0.375rem; }
+    input, select { width: 100%; min-width: 0; padding: 0 0.625rem; background: var(--panel); border: 1px solid var(--edge); }
+    button { padding: 0 0.875rem; background: transparent; border: 1px solid var(--edge); cursor: pointer; }
+    button:hover { border-color: var(--text); }
+    button.main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+    .field { display: grid; gap: 0.25rem; min-width: 0; }
+    .field > span, .quiet { color: var(--quiet); font-size: 0.875rem; }
+    .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+    .wide { grid-column: 1 / -1; }
+    #add { padding: 1rem; background: var(--panel); border: 1px solid var(--rule); border-radius: 0.5rem; }
+    #add .tags, #add button { grid-column: 1 / -1; }
+    #message { position: sticky; top: 0; min-height: 2.5rem; margin: 0.25rem 0; padding: 0.5rem 0; overflow-wrap: anywhere; }
+    /* Stays in sight when the change was made further down the list. */
+    #message:not(:empty) { z-index: 1; background: var(--back); }
+    #freshness { margin-top: 0.75rem; }
+    .bad { color: var(--bad); }
+    .heading { display: flex; justify-content: space-between; align-items: baseline; margin: 1.25rem 0 0.25rem; }
+    ul { margin: 0; padding: 0; list-style: none; }
+    li { border-top: 1px solid var(--rule); padding: 0.5rem 0; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+    .row > label { flex: 1 1 12rem; min-width: 0; min-height: 2.75rem; display: flex; align-items: center; gap: 0.75rem; cursor: pointer; }
+    .row input[type=checkbox] { flex: none; width: 1.25rem; min-height: 1.25rem; height: 1.25rem; margin: 0 0 0 0.25rem; accent-color: var(--accent); }
+    .row input[name=title] { flex: 1 1 8rem; width: auto; }
+    .title { min-width: 0; overflow-wrap: anywhere; }
+    .done .title { color: var(--quiet); text-decoration: line-through; }
+    .facts { padding-left: 2.25rem; overflow-wrap: anywhere; }
+    dialog { width: min(24rem, calc(100vw - 2rem)); padding: 1.25rem; background: var(--panel); color: var(--text); border: 1px solid var(--edge); border-radius: 0.5rem; }
+    dialog::backdrop { background: rgb(0 0 0 / 0.5); }
+    dialog form { display: grid; gap: 0.75rem; overflow-wrap: anywhere; }
+    .choices { display: flex; justify-content: flex-end; gap: 0.5rem; }
+    @media (min-width: 40rem) {
+      #add .fields { grid-template-columns: 9rem 11rem 1fr auto; align-items: end; }
+      #add .tags, #add button { grid-column: auto; }
+      #view { grid-template-columns: 1fr 9rem 13rem; }
+      #view .wide { grid-column: auto; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Tasks</h1>
+  <noscript>This page needs JavaScript.</noscript>
+
+  <form id="add" class="fields" aria-label="Add a task">
+    <label class="field wide"><span>New task</span><input name="title" required autocomplete="off"></label>
+    <div class="fields wide">
+      <label class="field"><span>Priority</span>
+        <select name="priority">
+          <option value="low">Low</option>
+          <option value="normal" selected>Normal</option>
+          <option value="high">High</option>
+        </select>
+      </label>
+      <label class="field"><span>Due date</span><input name="due" type="date" max="9999-12-31"></label>
+      <label class="field tags"><span>Tags, separated by commas</span><input name="tags" autocomplete="off" autocapitalize="none"></label>
+      <button class="main">Add task</button>
+    </div>
+  </form>
+
+  <p id="message" role="status"></p>
+
+  <form id="view" class="fields" role="search" aria-label="Find tasks">
+    <label class="field wide"><span>Search titles</span><input name="q" type="search" autocomplete="off"></label>
+    <label class="field"><span>Show</span>
+      <select name="done">
+        <option value="">All</option>
+        <option value="false">To do</option>
+        <option value="true">Done</option>
+      </select>
+    </label>
+    <label class="field"><span>Sort by</span>
+      <select name="sort">
+        <option value="id asc">Oldest first</option>
+        <option value="id desc">Newest first</option>
+        <option value="due asc">Due date</option>
+        <option value="priority desc">Priority, high first</option>
+        <option value="title asc">Title</option>
+        <option value="updated desc">Last changed</option>
+      </select>
+    </label>
+  </form>
+
+  <div class="heading">
+    <h2 id="list-name" tabindex="-1">List</h2>
+    <p id="count" class="quiet" role="status"></p>
+  </div>
+  <p id="stale" class="bad" role="alert"></p>
+  <ul id="list" aria-labelledby="list-name"></ul>
+  <p id="freshness" class="quiet"></p>
+</main>
+
+<template id="task">
+  <li>
+    <div class="row" data-part="shown">
+      <label><input type="checkbox" name="done"><span class="title" dir="auto"></span></label>
+      <button type="button" name="edit">Edit</button>
+      <button type="button" name="remove">Delete</button>
+    </div>
+    <form class="row" data-part="editor" hidden>
+      <input name="title" aria-label="Title" required autocomplete="off" dir="auto">
+      <button class="main">Save</button>
+      <button type="button" name="cancel">Cancel</button>
+    </form>
+    <p class="facts quiet"></p>
+  </li>
+</template>
+
+<dialog id="key" aria-labelledby="key-name">
+  <form method="dialog">
+    <h2 id="key-name">API key needed</h2>
+    <p id="key-why"></p>
+    <label class="field"><span>API key</span><input name="key" type="password" required pattern="[ -~]*[!-~][ -~]*" title="Plain letters, digits and symbols" autocomplete="off"></label>
+    <div class="choices">
+      <button type="button" name="cancel">Cancel</button>
+      <button class="main" value="yes">Use key</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="sure" aria-labelledby="sure-name">
+  <form method="dialog">
+    <h2 id="sure-name">Delete this task?</h2>
+    <p id="sure-title" dir="auto"></p>
+    <div class="choices">
+      <button type="button" name="cancel">Cancel</button>
+      <button class="main" value="yes">Delete</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+"use strict"
+const POLL_MS = 10000
+const KEY = "tasks-api-key"
+const el = id => document.getElementById(id)
+const list = el("list"), add = el("add"), view = el("view")
+
+function say(text, bad = false) {
+  el("message").textContent = text
+  el("message").classList.toggle("bad", bad)
+}
+
+// Dialogs
+
+/** Opens a dialog. Answers true if it was accepted, false on Cancel or Escape. */
+function ask(dialog) {
+  dialog.returnValue = ""
+  dialog.showModal()
+  return new Promise(done => {
+    dialog.addEventListener("close", () => done(dialog.returnValue === "yes"), { once: true })
+  })
+}
+
+for (const dialog of document.querySelectorAll("dialog")) {
+  dialog.querySelector("[name=cancel]").onclick = () => dialog.close()
+}
+
+let asking = null
+
+/** Asks for the API key once, however many requests need it. */
+function askKey(refused) {
+  asking ??= (async () => {
+    const input = el("key").querySelector("input")
+    input.value = ""
+    el("key-why").textContent = refused
+      ? "The server did not accept that key."
+      : "This server only lets you change tasks with its API key. It is forgotten when you close this tab."
+    const given = await ask(el("key"))
+    if (given) sessionStorage.setItem(KEY, input.value.trim())
+    input.value = ""
+    asking = null
+    return given
+  })()
+  return asking
+}
+
+// Changing tasks
+
+/** Why the server refused a change. Its own rules carry no text, so say what they are. */
+async function reason(answer) {
+  if (answer.status === 404) return "That task no longer exists."
+  if (answer.status === 422) {
+    return "Not saved. A title must not be blank, a due date must exist, and there can be up to 10 tags of up to 30 characters each."
+  }
+  const problem = await answer.json().catch(() => ({}))
+  return "Not saved. The server answered: " + (problem.detail || problem.title || answer.status)
+}
+
+/** Sends a change. On 401 it asks for the key and tries again. */
+async function send(method, path, body) {
+  for (;;) {
+    const key = sessionStorage.getItem(KEY)
+    const headers = {}
+    if (body) headers["Content-Type"] = "application/json"
+    if (key) headers.Authorization = "Bearer " + key
+    const answer = await fetch(path, { method, headers, body: body && JSON.stringify(body) })
+      .catch(() => { throw new Error("Not saved. The server cannot be reached.") })
+    if (answer.ok) return
+    if (answer.status !== 401) throw new Error(await reason(answer))
+    // Another request may have stored a newer key in the meantime: then only try again.
+    if (sessionStorage.getItem(KEY) !== key) continue
+    sessionStorage.removeItem(KEY)
+    if (!await askKey(key !== null)) throw new Error("Not saved. The server needs its API key.")
+  }
+}
+
+/** Runs one change, says how it went, and shows the result. Answers whether it worked. */
+async function change(done, method, path, body) {
+  say("")
+  try {
+    await send(method, path, body)
+    say(done)
+    return true
+  } catch (error) {
+    say(error.message, true)
+    return false
+  } finally {
+    load()
+  }
+}
+
+add.onsubmit = async event => {
+  event.preventDefault()
+  const button = add.querySelector("button")
+  if (button.ariaDisabled === "true") return
+  // Not `disabled`, which would drop the keyboard focus.
+  button.ariaDisabled = "true"
+  const { title, priority, due, tags } = add.elements
+  const draft = { title: title.value, priority: priority.value, due: due.value || null, tags: tags.value.split(",") }
+  if (await change("Added: " + draft.title.trim(), "POST", "/tasks", draft)) {
+    add.reset()
+    title.focus()
+  }
+  button.ariaDisabled = "false"
+}
+
+// The list
+
+const rows = new Map()
+
+function newRow(id) {
+  const item = el("task").content.firstElementChild.cloneNode(true)
+  const part = name => item.querySelector(`[data-part=${name}]`)
+  const shown = part("shown"), editor = part("editor")
+  const { done, edit, remove } = Object.fromEntries([...shown.querySelectorAll("[name]")].map(e => [e.name, e]))
+  const row = { item, shown, editor, done, edit, remove, task: null }
+  const path = "/tasks/" + id
+
+  const showEditor = open => {
+    editor.hidden = !open
+    shown.hidden = open
+    if (open) editor.elements.title.select()
+    else edit.focus()
+  }
+  done.onchange = async () => {
+    const wanted = done.checked
+    if (!await change("", "PATCH", path, { done: wanted })) done.checked = row.task.done
+  }
+  edit.onclick = () => {
+    editor.elements.title.value = row.task.title
+    showEditor(true)
+  }
+  editor.elements.cancel.onclick = () => showEditor(false)
+  editor.onkeydown = event => {
+    if (event.key === "Escape" && !event.isComposing) showEditor(false)
+  }
+  editor.onsubmit = async event => {
+    event.preventDefault()
+    const title = editor.elements.title.value
+    if (title === row.task.title || await change("Saved.", "PATCH", path, { title })) showEditor(false)
+  }
+  remove.onclick = async () => {
+    const { title } = row.task
+    el("sure-title").textContent = title
+    if (await ask(el("sure"))) await change("Deleted: " + title, "DELETE", path)
+  }
+  return row
+}
+
+function facts(task) {
+  const found = []
+  if (task.priority !== "normal") found.push(task.priority === "high" ? "High priority" : "Low priority")
+  if (task.due) found.push("Due " + task.due)
+  if (task.tags.length) found.push("Tags: " + task.tags.join(", "))
+  return found.join(" \u00b7 ")
+}
+
+function fill(row, task) {
+  row.task = task
+  row.item.classList.toggle("done", task.done)
+  row.item.querySelector(".title").textContent = task.title
+  row.done.checked = task.done
+  row.edit.ariaLabel = "Edit " + task.title
+  row.remove.ariaLabel = "Delete " + task.title
+  const line = row.item.querySelector(".facts")
+  line.textContent = facts(task)
+  line.hidden = !line.textContent
+}
+
+/** Updates the rows in place, so that a refresh keeps the focus and an open editor. */
+function render(tasks) {
+  const held = document.activeElement
+  const at = [...list.children].findIndex(item => item.contains(held))
+  const ids = new Set(tasks.map(task => task.id))
+  for (const [id, row] of rows) {
+    if (ids.has(id)) continue
+    if (!row.editor.hidden) say("The task you were editing is no longer in this list.", true)
+    row.item.remove()
+    rows.delete(id)
+  }
+  tasks.forEach((task, i) => {
+    if (!rows.has(task.id)) rows.set(task.id, newRow(task.id))
+    const row = rows.get(task.id)
+    fill(row, task)
+    if (list.children[i] !== row.item) list.insertBefore(row.item, list.children[i] ?? null)
+  })
+  if (at < 0) return
+  // The focused row was moved or is gone: stay on it, or go to the one that took its place.
+  if (held.isConnected) return held.focus()
+  const next = list.children[Math.min(at, list.children.length - 1)]
+  const same = next?.querySelector(`[data-part=shown]:not([hidden]) [name="${held.name}"]`)
+  ;(same ?? el("list-name")).focus()
+}
+
+function query() {
+  const { q, done, sort } = view.elements
+  const [by, order] = sort.value.split(" ")
+  const params = new URLSearchParams({ sort: by, order })
+  if (q.value) params.set("q", q.value)
+  if (done.value) params.set("done", done.value)
+  return params
+}
+
+function setText(node, text) {
+  // Setting the same text again would make screen readers repeat it.
+  if (node.textContent !== text) node.textContent = text
+}
+
+let loading = false, again = false, stale = false
+
+/** Fetches and shows the list. Calls made while one is running become one more run. */
+async function load() {
+  again = true
+  if (loading) return
+  loading = true
+  while (again) {
+    again = false
+    const params = query()
+    const tasks = await fetch("/tasks?" + params, { signal: AbortSignal.timeout(POLL_MS) })
+      .then(answer => answer.ok ? answer.json() : null)
+      .catch(() => null)
+    stale = tasks === null
+    setText(el("stale"), stale ? "The list could not be refreshed. Trying again every 10 seconds." : "")
+    if (stale) continue
+    render(tasks)
+    const narrowed = params.has("q") || params.has("done")
+    setText(el("count"), tasks.length === 0 ? (narrowed ? "No matching tasks" : "No tasks yet")
+      : tasks.length === 1 ? "1 task" : tasks.length + " tasks")
+  }
+  loading = false
+}
+
+let typing
+view.onsubmit = event => event.preventDefault()
+view.oninput = event => {
+  clearTimeout(typing)
+  typing = setTimeout(load, event.target.name === "q" ? 200 : 0)
+}
+
+// Staying up to date
+
+let source = null, live = false, wasLive = false
+
+function setLive(on) {
+  live = on
+  setText(el("freshness"), on ? "Updates as tasks change." : "Checks for changes every 10 seconds.")
+}
+
+function listen() {
+  source = new EventSource("/tasks/events")
+  source.onopen = () => {
+    wasLive = true
+    setLive(true)
+    load()
+  }
+  source.addEventListener("change", load)
+  source.onerror = () => setLive(false)
+}
+
+setInterval(() => {
+  if (document.hidden) return
+  // The browser reconnects by itself, except after some errors. If the stream never worked, this
+  // server has none.
+  if (wasLive && source.readyState === EventSource.CLOSED) listen()
+  if (!live || stale) load()
+}, POLL_MS)
+
+// A browser allows about six connections to a server, so hidden tabs give theirs back.
+document.onvisibilitychange = () => {
+  source?.close()
+  setLive(false)
+  if (document.hidden) return
+  listen()
+  load()
+}
+
+setLive(false)
+if (!document.hidden) listen()
+load()
+</script>
+</body>
+</html>
+"##

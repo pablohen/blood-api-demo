@@ -1,0 +1,26 @@
+/// Checks that the docs page loads only what this server has, byte for byte.
+namespace blood_api_demo
+
+test "the docs page loads the served Swagger UI files" {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App } {
+        let found: u64 = 0
+        for ep in Tasks.Http.contract().endpoints {
+            if !ep.path.starts_with("/docs/assets/") { continue }
+            found += 1
+            let file = http.call_req(http.TestReq.get(ep.path))
+            assert file.status == 200
+            assert file.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+            let hash = std.enc.base64_str(std.crypto.sha384(std.bytes.of_str(file.body_text()?)), .Standard)
+            assert DOCS_HTML.contains("=\"${ep.path}\"\n    integrity=\"sha384-$hash\"")
+        }
+        assert found == 2
+        assert !DOCS_HTML.contains("//")
+    }
+}
+
+test "an unknown docs file is 404" {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App } {
+        assert http.call_req(http.TestReq.get("/docs/assets/5.36.0/other.js")).status == 404
+        assert http.call_req(http.TestReq.get("/docs/assets/5.35.0/swagger-ui.css")).status == 404
+    }
+}

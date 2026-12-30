@@ -1,0 +1,29 @@
+/// Keeps other websites away from a server that runs on the user's own machine. A browser lets any
+/// page send requests to localhost, and without an API key nothing else would stop them.
+namespace blood_api_demo
+
+/// The server only listens on this machine, so any other name was made to point here by someone
+/// else, to pass as the same site (DNS rebinding).
+priv fn is_local(host: str) -> bool {
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if host == name || host.starts_with("$name:") { return true }
+    }
+    false
+}
+
+/// Browsers name the page a change comes from in `Origin`. Other clients leave it out.
+priv fn is_allowed(req: http.Request) -> bool {
+    let host = std.text.lower(req.header("Host") ?? "")
+    if !is_local(host) { return false }
+    if req.method() == .Get || req.method() == .Head { return true }
+    match req.header("Origin") {
+        .Some(origin) => std.text.lower(origin) == "http://$host",
+        .None => true,
+    }
+}
+
+/// The 403 for a request with another host name, or a change sent by another website's page.
+pub fn refuse_outsider(req: http.Request) -> Option<http.Response> {
+    if is_allowed(req) { return .None }
+    .Some(http.Response.status_problem(403))
+}

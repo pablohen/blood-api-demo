@@ -1,1 +1,3 @@
 * text=auto eol=lf
+# Minified third-party code: not useful in a diff.
+/vendor/swagger-ui/*.blood -diff linguist-vendored

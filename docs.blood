@@ -1,14 +1,15 @@
 /// The API's documentation: the OpenAPI document and the Swagger UI page that shows it.
 namespace blood_api_demo
 
-/// Written by hand, because the document `http` generates has no body schemas. A test checks its
-/// paths, methods and success statuses against the routes of `Tasks`.
+/// Written by hand, because the document `http` generates has no body schemas. Tests check its
+/// paths, methods and success statuses against the routes of `Tasks`, and its parameters, fields
+/// and allowed values against the Blood types.
 pub const OPENAPI_JSON: str = r##"{
   "openapi": "3.1.0",
   "info": {
     "title": "Tasks API",
     "version": "0.1.0",
-    "description": "A small in-memory tasks API written in Blood. Tasks are gone when the server stops."
+    "description": "A small tasks API written in Blood. Tasks are kept on disk. The server answers 403 to any request for a host name other than localhost, 127.0.0.1 or [::1]."
   },
   "tags": [
     {
@@ -35,11 +36,106 @@ pub const OPENAPI_JSON: str = r##"{
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "required": false,
+            "description": "Only tasks with this priority",
+            "schema": {
+              "$ref": "#/components/schemas/Priority"
+            }
+          },
+          {
+            "name": "tag",
+            "in": "query",
+            "required": false,
+            "description": "Only tasks with this tag, trimmed and lowercased first",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 30
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "Only tasks with this text in the title, ignoring ASCII case",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "description": "Ties are in id order. `priority` puts low first, and `title` compares by character code. For `due`, tasks without a due date come last in both directions",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "id",
+                "title",
+                "priority",
+                "due",
+                "created",
+                "updated"
+              ],
+              "default": "id"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "description": "The direction of `sort`",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "default": "asc"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "How many tasks to answer with at most. No limit by default",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "How many matching tasks to skip",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0,
+              "default": 0
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "The matching tasks",
+            "headers": {
+              "X-Total-Count": {
+                "description": "How many tasks match, before `limit` and `offset`",
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -52,7 +148,7 @@ pub const OPENAPI_JSON: str = r##"{
             }
           },
           "400": {
-            "description": "`done` is not a boolean",
+            "description": "A query parameter has a bad value, or is given twice",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -65,8 +161,23 @@ pub const OPENAPI_JSON: str = r##"{
                 }
               }
             }
+          },
+          "500": {
+            "description": "The store could not read or write",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Internal Server Error",
+                  "status": 500
+                }
+              }
+            }
           }
-        }
+        },
+        "description": "Tasks must match every filter that is given."
       },
       "post": {
         "tags": [
@@ -82,11 +193,22 @@ pub const OPENAPI_JSON: str = r##"{
                 "$ref": "#/components/schemas/TaskDraft"
               },
               "example": {
-                "title": "buy milk"
+                "title": "buy milk",
+                "priority": "high",
+                "due": "2027-01-15",
+                "tags": [
+                  "home",
+                  "shop"
+                ]
               }
             }
           }
         },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
         "responses": {
           "201": {
             "description": "The new task",
@@ -98,8 +220,56 @@ pub const OPENAPI_JSON: str = r##"{
               }
             }
           },
+          "401": {
+            "description": "The server was started with an API key, and the request does not carry it",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Always `Bearer`",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Unauthorized",
+                  "status": 401
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Sent by a page of another website",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Forbidden",
+                  "status": 403
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is larger than 1 MiB",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "Content Too Large"
+              }
+            }
+          },
           "422": {
-            "description": "Invalid JSON, a field of the wrong type, or a blank title",
+            "description": "Invalid JSON, a field of the wrong type, or a value the rules for the field refuse",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -108,6 +278,57 @@ pub const OPENAPI_JSON: str = r##"{
                 "example": {
                   "title": "Unprocessable Content",
                   "status": 422
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The store could not read or write",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Internal Server Error",
+                  "status": 500
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tasks/events": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "operationId": "events",
+        "summary": "Listen for changes",
+        "description": "A stream that stays open and sends a `change` event after each task is added, changed or removed, and a comment about every 15 seconds without one. Changes made while a client is not connected are not sent again, so fetch the tasks after each (re)connect. A client that reads too slowly is disconnected. Swagger UI cannot show a stream that does not end; use `curl -N` or an `EventSource`.",
+        "responses": {
+          "200": {
+            "description": "The stream. The data of each `change` event is a `Change` in JSON",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "event: change\ndata: {\"kind\":\"added\",\"id\":1}\n\n"
+              }
+            }
+          },
+          "503": {
+            "description": "Too many streams are open",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Service Unavailable",
+                  "status": 503
                 }
               }
             }
@@ -159,6 +380,20 @@ pub const OPENAPI_JSON: str = r##"{
                 }
               }
             }
+          },
+          "500": {
+            "description": "The store could not read or write",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Internal Server Error",
+                  "status": 500
+                }
+              }
+            }
           }
         }
       },
@@ -167,8 +402,8 @@ pub const OPENAPI_JSON: str = r##"{
           "tasks"
         ],
         "operationId": "update",
-        "summary": "Change a task's title or done flag",
-        "description": "A field that is left out keeps its value.",
+        "summary": "Change some fields of a task",
+        "description": "A field that is left out or null keeps its value. Sets `updated`, also if nothing else changes.",
         "parameters": [
           {
             "name": "id",
@@ -190,11 +425,17 @@ pub const OPENAPI_JSON: str = r##"{
                 "$ref": "#/components/schemas/TaskPatch"
               },
               "example": {
-                "done": true
+                "done": true,
+                "due": ""
               }
             }
           }
         },
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
         "responses": {
           "200": {
             "description": "The changed task",
@@ -202,6 +443,43 @@ pub const OPENAPI_JSON: str = r##"{
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Task"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The server was started with an API key, and the request does not carry it",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Always `Bearer`",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Unauthorized",
+                  "status": 401
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Sent by a page of another website",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Forbidden",
+                  "status": 403
                 }
               }
             }
@@ -220,8 +498,19 @@ pub const OPENAPI_JSON: str = r##"{
               }
             }
           },
+          "413": {
+            "description": "The body is larger than 1 MiB",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "Content Too Large"
+              }
+            }
+          },
           "422": {
-            "description": "Invalid JSON, a field of the wrong type, or a blank title",
+            "description": "Invalid JSON, a field of the wrong type, or a value the rules for the field refuse",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -230,6 +519,20 @@ pub const OPENAPI_JSON: str = r##"{
                 "example": {
                   "title": "Unprocessable Content",
                   "status": 422
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The store could not read or write",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Internal Server Error",
+                  "status": 500
                 }
               }
             }
@@ -255,9 +558,51 @@ pub const OPENAPI_JSON: str = r##"{
             "example": 1
           }
         ],
+        "security": [
+          {
+            "apiKey": []
+          }
+        ],
         "responses": {
           "204": {
             "description": "Deleted"
+          },
+          "401": {
+            "description": "The server was started with an API key, and the request does not carry it",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Always `Bearer`",
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Unauthorized",
+                  "status": 401
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Sent by a page of another website",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Forbidden",
+                  "status": 403
+                }
+              }
+            }
           },
           "404": {
             "description": "No task has this id",
@@ -269,6 +614,20 @@ pub const OPENAPI_JSON: str = r##"{
                 "example": {
                   "title": "Not Found",
                   "status": 404
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The store could not read or write",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "title": "Internal Server Error",
+                  "status": 500
                 }
               }
             }
@@ -299,38 +658,94 @@ pub const OPENAPI_JSON: str = r##"{
     }
   },
   "components": {
+    "securitySchemes": {
+      "apiKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "The value of `API_KEY` the server was started with. If it was started without one, no key is needed"
+      }
+    },
     "schemas": {
       "Task": {
         "type": "object",
         "required": [
           "id",
           "title",
-          "done"
+          "done",
+          "priority",
+          "due",
+          "tags",
+          "created",
+          "updated"
         ],
         "properties": {
           "id": {
             "type": "integer",
-            "format": "int64",
-            "examples": [
-              1
-            ]
+            "format": "int64"
           },
           "title": {
-            "type": "string",
-            "examples": [
-              "buy milk"
-            ]
+            "type": "string"
           },
           "done": {
-            "type": "boolean",
-            "examples": [
-              false
-            ]
+            "type": "boolean"
+          },
+          "priority": {
+            "$ref": "#/components/schemas/Priority"
+          },
+          "due": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "A calendar date, or null if there is none"
+          },
+          "tags": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "type": "string",
+              "maxLength": 30
+            }
+          },
+          "created": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC, in whole seconds"
+          },
+          "updated": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The time of the last change, or `created` if there was none. UTC, in whole seconds"
           }
-        }
+        },
+        "examples": [
+          {
+            "id": 1,
+            "title": "buy milk",
+            "done": false,
+            "priority": "high",
+            "due": "2027-01-15",
+            "tags": [
+              "home",
+              "shop"
+            ],
+            "created": "2026-12-30T11:20:21Z",
+            "updated": "2026-12-30T11:20:21Z"
+          }
+        ]
+      },
+      "Priority": {
+        "type": "string",
+        "enum": [
+          "low",
+          "normal",
+          "high"
+        ]
       },
       "TaskDraft": {
         "type": "object",
+        "description": "An optional field that is left out or null gets its default",
         "required": [
           "title"
         ],
@@ -338,18 +753,103 @@ pub const OPENAPI_JSON: str = r##"{
           "title": {
             "type": "string",
             "description": "Trimmed; must not be blank"
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Priority"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`normal` by default"
+          },
+          "due": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "A calendar date. None by default"
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Trimmed and lowercased (ASCII); blank and repeated tags are dropped. At most 10 remain, of at most 30 characters each",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
       "TaskPatch": {
         "type": "object",
+        "description": "A field that is left out or null keeps its value",
         "properties": {
           "title": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Trimmed; must not be blank"
           },
           "done": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Priority"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "due": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A calendar date, `YYYY-MM-DD`, or `\"\"` to clear the due date"
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Replaces all tags; `[]` clears them. Trimmed and lowercased (ASCII); blank and repeated tags are dropped. At most 10 remain, of at most 30 characters each",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Change": {
+        "type": "object",
+        "description": "The data of a `change` event",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "added",
+              "changed",
+              "removed"
+            ]
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -390,22 +890,23 @@ pub const OPENAPI_JSON: str = r##"{
   }
 }"##
 
-/// Loads Swagger UI from a CDN, pinned to one version and checked by hash.
+/// Loads Swagger UI from this server (see `vendor/swagger-ui`). The hashes make the browser refuse a
+/// file that was changed by mistake, and no validator service is asked about the document.
 pub const DOCS_HTML: str = r##"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Tasks API docs</title>
-  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css"
-    integrity="sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc" crossorigin="anonymous">
+  <link rel="stylesheet" href="/docs/assets/5.36.0/swagger-ui.css"
+    integrity="sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc">
 </head>
 <body>
-  <div id="swagger-ui">Loading Swagger UI from unpkg.com. If this stays here, check your internet connection.</div>
-  <script src="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js"
-    integrity="sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+" crossorigin="anonymous"></script>
+  <div id="swagger-ui">Loading Swagger UI. If this stays here, check that JavaScript is on.</div>
+  <script src="/docs/assets/5.36.0/swagger-ui-bundle.js"
+    integrity="sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+"></script>
   <script>
-    SwaggerUIBundle({ url: "/openapi.json", dom_id: "#swagger-ui", tryItOutEnabled: true })
+    SwaggerUIBundle({ url: "/openapi.json", dom_id: "#swagger-ui", tryItOutEnabled: true, validatorUrl: null })
   </script>
 </body>
 </html>

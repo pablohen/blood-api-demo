@@ -1,0 +1,78 @@
+/// Which changes are announced, and how the stream is routed and limited, without a socket.
+namespace blood_api_demo
+
+priv const NOW: str = "2026-01-01T00:00:00Z"
+
+priv fn conn(slot: u32) -> http.ConnId { http.ConnId { slot, gen: 1 } }
+
+/// The data of the events queued since the last call.
+priv fn queued() -> Vec<str> needs { http.SseHub } {
+    [delivery.frame.data.clone() for delivery in http.SseHub.drain_pending()]
+}
+
+test "each change is announced once, and changes that did not happen are not" {
+    provide { std.sys.Random.Fixed, http.SseHub.Memory(HUB_CONFIG), TaskStore.Memory, TaskStore.Announced } {
+        assert open_stream(conn(1)) is .Sse { .. }
+        let _ = TaskStore.insert(Task.Draft { title: "a" }, NOW)?
+        let _ = TaskStore.change(1, Task.Patch { done: .Some(true) }, NOW)?
+        let _ = TaskStore.change(9, Task.Patch { done: .Some(true) }, NOW)?
+        let _ = TaskStore.remove(1)?
+        let _ = TaskStore.remove(1)?
+        let _ = TaskStore.list(Task.Query {})?
+        assert queued() == ["{\"kind\":\"added\",\"id\":1}", "{\"kind\":\"changed\",\"id\":1}", "{\"kind\":\"removed\",\"id\":1}"]
+    }
+}
+
+priv layer TaskStore.Broken: TaskStore {
+    fn list(_query: Task.Query) -> Task.Page fails { StoreError } { fail StoreError {} }
+    fn find(_id: u64) -> Option<Task> fails { StoreError } { fail StoreError {} }
+    fn insert(_draft: Task.Draft, _now: str) -> Task fails { StoreError } { fail StoreError {} }
+    fn change(_id: u64, _patch: Task.Patch, _now: str) -> Option<Task> fails { StoreError } { fail StoreError {} }
+    fn remove(_id: u64) -> bool fails { StoreError } { fail StoreError {} }
+}
+
+test "a change the store could not make is not announced" {
+    provide { std.sys.Random.Fixed, http.SseHub.Memory(HUB_CONFIG), TaskStore.Broken, TaskStore.Announced } {
+        assert open_stream(conn(1)) is .Sse { .. }
+        assert (try TaskStore.insert(Task.Draft { title: "a" }, NOW)) is .Err(_)
+        assert (try TaskStore.change(1, Task.Patch {}, NOW)) is .Err(_)
+        assert (try TaskStore.remove(1)) is .Err(_)
+        assert queued().len() == 0
+    }
+}
+
+test "the number of streams is limited, and closing one makes room" {
+    provide { std.sys.Random.Fixed, http.SseHub.Memory(HUB_CONFIG) } {
+        for i in 0..MAX_STREAMS { assert open_stream(conn(i.to_u32())) is .Sse { .. } }
+        assert open_stream(conn(1000)) is .Reply(answer) && answer.status == 503
+        http.SseHub.unsubscribe_all(conn(0))
+        assert open_stream(conn(1000)) is .Sse { .. }
+    }
+}
+
+test "the stream wins over /tasks/{id}, and the other routes still answer" {
+    provide {
+        std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Random.Fixed, http.SseHub.Memory(HUB_CONFIG), TaskStore.Memory, TaskStore.Announced,
+        Tasks.Live, Tasks.Http.App, http.Exchange.FromApp, Tasks.WithEvents,
+    } {
+        let stream = http.call_exchange(http.TestReq.get(EVENTS_PATH))
+        assert stream.status == 200
+        assert stream.header("Content-Type") == .Some("text/event-stream")
+        assert http.call_exchange(http.TestReq.post("/tasks").body_json("{\"title\":\"a\"}")).status == 201
+        assert http.call_exchange(http.TestReq.get("/tasks/1")).status == 200
+        assert http.call_exchange(http.TestReq.get("/tasks/2")).status == 404
+        assert http.call_exchange(http.TestReq.get("/nope")).status == 404
+        assert http.call_exchange(http.TestReq.post(EVENTS_PATH)).status == 405
+    }
+}
+
+test "the OpenAPI document describes the stream and its events" {
+    let doc = std.json.Value.parse(OPENAPI_JSON)?
+    let responses = doc.get("paths")?.get(EVENTS_PATH)?.get("get")?.get("responses")?
+    assert responses.get("200")?.get("content")?.get_view("text/event-stream") is .Some(_)
+    let schema = doc.get("components")?.get("schemas")?.get("Change")?
+    let sample = std.json.Value.parse(std.json.encode(Change { kind: .Added, id: 1 }))?
+    assert names(schema.get("properties")?) == names(sample)
+    let kinds = [std.json.encode(kind) for kind in [Change.Kind.Added, Change.Kind.Changed, Change.Kind.Removed]]
+    assert schema.get("properties")?.get("kind")?.get("enum")?.encode() == "[${std.text.join(kinds, ",")}]"
+}

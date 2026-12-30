@@ -1,0 +1,98 @@
+/// Which tasks `GET /tasks` answers with, and in what order. Both stores call `select`, so they
+/// cannot differ.
+namespace blood_api_demo
+
+pub const MAX_LIMIT: u64 = 100
+
+@derive(Copy, Eq, Show, http.ParamValue, cli.Value)
+pub enum Task.Sort {
+    @http.ParamValue(name: "id")
+    Id,
+    @http.ParamValue(name: "title")
+    Title,
+    @http.ParamValue(name: "priority")
+    Priority,
+    @http.ParamValue(name: "due")
+    Due,
+    @http.ParamValue(name: "created")
+    Created,
+    @http.ParamValue(name: "updated")
+    Updated,
+}
+
+@derive(Copy, Eq, Show, http.ParamValue, cli.Value)
+pub enum Task.Order {
+    @http.ParamValue(name: "asc")
+    Asc,
+    @http.ParamValue(name: "desc")
+    Desc,
+}
+
+/// Query string of `GET /tasks`. A filter that is left out matches every task.
+@derive(Eq, Show, http.Query)
+pub struct Task.Query {
+    pub done: Option<bool> = .None,
+    pub priority: Option<Task.Priority> = .None,
+    pub tag: Option<str> = .None,
+    /// Text to look for in titles, ignoring ASCII case.
+    pub q: Option<str> = .None,
+    pub sort: Task.Sort = .Id,
+    pub order: Task.Order = .Asc,
+    pub limit: Option<u64> = .None,
+    pub offset: u64 = 0,
+}
+
+/// The tasks to answer with, and how many matched before `limit` and `offset`.
+@derive(Eq, Show)
+pub struct Task.Page {
+    pub tasks: Vec<Task>,
+    pub total: u64,
+}
+
+priv fn matches(task: Task, query: Task.Query) -> bool {
+    if query.done is .Some(done) && task.done != done { return false }
+    if query.priority is .Some(priority) && task.priority != priority { return false }
+    if query.tag is .Some(tag) && !task.tags.contains(tag) { return false }
+    if query.q is .Some(text) && (try std.text.find_fold_from(task.title, text, 0)) is .Err(_) { return false }
+    true
+}
+
+priv fn directed(ordering: Ordering, order: Task.Order) -> Ordering {
+    match order {
+        .Asc => ordering,
+        .Desc => ordering.reverse(),
+    }
+}
+
+/// Tasks without a due date come last in both directions, so they skip `directed`.
+priv fn compare_due(a: Option<str>, b: Option<str>, order: Task.Order) -> Ordering {
+    match (a, b) {
+        (.Some(x), .Some(y)) => directed(x.cmp(y), order),
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+        (.None, .None) => .Equal,
+    }
+}
+
+/// Dates and times compare as text, because their formats have a fixed width.
+priv fn compare(a: Task, b: Task, sort: Task.Sort, order: Task.Order) -> Ordering {
+    let by_field = match sort {
+        .Id => directed(a.id.cmp(b.id), order),
+        .Title => directed(a.title.cmp(b.title), order),
+        .Priority => directed(a.priority.cmp(b.priority), order),
+        .Due => compare_due(a.due, b.due, order),
+        .Created => directed(a.created.cmp(b.created), order),
+        .Updated => directed(a.updated.cmp(b.updated), order),
+    }
+    by_field.then(a.id.cmp(b.id))
+}
+
+/// Filters, then sorts (ties by lowest id), then takes the page.
+pub fn select(move tasks: Vec<Task>, query: Task.Query) -> Task.Page {
+    tasks.retain({ t => matches(t, query) })
+    tasks.sort_by({ (a: Task, b: Task) -> Ordering => compare(a, b, query.sort, query.order) })
+    let total = tasks.len()
+    tasks.drop_front(query.offset)
+    if query.limit is .Some(limit) { tasks.truncate(limit) }
+    Task.Page { tasks, total }
+}

@@ -2,66 +2,51 @@
 namespace blood_api_demo
 
 test "a new task can be read back" {
-    provide { Tasks.Memory, Tasks.Http.App, http.Call.Loopback } {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App, http.Call.Loopback } {
         let api = Tasks.Http.Client { base: "http://local" }
-        let made = api.add(Task.Draft { title: "  buy milk " })?
-        assert made == Task { id: 1, title: "buy milk", done: false }
+        let made = api.add(Task.Draft { title: "  buy milk ", priority: .Some(.High), tags: .Some(["Shop"]) })?
+        assert made.id == 1 && made.title == "buy milk" && made.priority == .High && made.tags == ["shop"]
         let second = api.add(Task.Draft { title: "call home" })?
         assert api.get(1)? == made
         assert api.get(2)? == second
     }
 }
 
-test "list filters by done" {
-    provide { Tasks.Memory, Tasks.Http.App, http.Call.Loopback } {
+test "the client can filter, sort and page" {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App, http.Call.Loopback } {
         let api = Tasks.Http.Client { base: "http://local" }
-        let _ = api.add(Task.Draft { title: "a" })?
-        let _ = api.add(Task.Draft { title: "b" })?
-        let _ = api.update(2, Task.Patch { title: .None, done: .Some(true) })?
-        assert api.list(.None)?.len() == 2
-        let finished = api.list(.Some(true))?
-        assert finished.len() == 1 && finished[0].id == 2
-        let open = api.list(.Some(false))?
-        assert open.len() == 1 && open[0].id == 1
-    }
-}
-
-test "update changes only the fields it is given" {
-    provide { Tasks.Memory } {
-        let _ = Tasks.add(Task.Draft { title: "a" })?
-        let done = Tasks.update(1, Task.Patch { title: .None, done: .Some(true) })?
-        assert done == Task { id: 1, title: "a", done: true }
-        let renamed = Tasks.update(1, Task.Patch { title: .Some("b"), done: .None })?
-        assert renamed == Task { id: 1, title: "b", done: true }
-        assert Tasks.get(1)? == renamed
+        for title in ["a", "b", "ab"] { let _ = api.add(Task.Draft { title: title.clone() })? }
+        let page = api.list(Task.Query { q: .Some("a"), sort: .Title, order: .Desc, limit: .Some(1) })?
+        assert page.header("X-Total-Count") == .Some("2")
+        assert page.body.len() == 1 && page.body[0].id == 3
     }
 }
 
 test "a deleted id is gone and never reused" {
-    provide { Tasks.Memory } {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live } {
         let _ = Tasks.add(Task.Draft { title: "a" })?
         let kept = Tasks.add(Task.Draft { title: "b" })?
         Tasks.remove(1)?
         assert (try Tasks.get(1)) is .Err(TaskError.Missing)
         assert (try Tasks.remove(1)) is .Err(TaskError.Missing)
-        assert Tasks.list(.None) == [kept]
+        assert Tasks.list(Task.Query {})?.body == [kept]
         Tasks.remove(2)?
         assert Tasks.add(Task.Draft { title: "c" })?.id == 3
     }
 }
 
 test "blank titles are refused and change nothing" {
-    provide { Tasks.Memory } {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live } {
         assert (try Tasks.add(Task.Draft { title: "  " })) is .Err(TaskError.BlankTitle)
-        assert Tasks.list(.None).len() == 0
-        let _ = Tasks.add(Task.Draft { title: "a" })?
+        assert Tasks.list(Task.Query {})?.body.len() == 0
+        let made = Tasks.add(Task.Draft { title: "a" })?
         assert (try Tasks.update(1, Task.Patch { title: .Some(""), done: .Some(true) })) is .Err(TaskError.BlankTitle)
-        assert Tasks.get(1)? == Task { id: 1, title: "a", done: false }
+        assert Tasks.get(1)? == made
     }
 }
 
 test "each outcome has its HTTP status" {
-    provide { Tasks.Memory, Tasks.Http.App } {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App } {
         assert http.call_req(http.TestReq.get("/health")).status == 200
         assert http.call_req(http.TestReq.post("/tasks").body_json("{\"title\":\"a\"}")).status == 201
         assert http.call_req(http.TestReq.post("/tasks").body_json("{\"title\":\" \"}")).status == 422
@@ -75,11 +60,12 @@ test "each outcome has its HTTP status" {
 }
 
 test "the docs page and its document are served" {
-    provide { Tasks.Memory, Tasks.Http.App } {
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App } {
         let home = http.call_req(http.TestReq.get("/"))
         assert home.status == 302
         assert home.header("Location") == .Some("/docs")
         let page = http.call_req(http.TestReq.get("/docs"))
+        assert page.header("Content-Security-Policy") == .Some("frame-ancestors 'none'")
         assert page.status == 200
         assert std.text.contains(page.body_text()?, "SwaggerUIBundle")
         let doc = http.call_req(http.TestReq.get("/openapi.json"))
@@ -90,10 +76,11 @@ test "the docs page and its document are served" {
 
 test "the OpenAPI document matches the routes" {
     let paths = std.json.Value.parse(OPENAPI_JSON)?.get("paths")?
-    let expected: u64 = 0
+    // `GET /tasks/events` is not a method of `Tasks`; events_tests.blood checks it.
+    let expected: u64 = 1
     for ep in Tasks.Http.contract().endpoints {
-        // The pages that serve the docs are not part of the documented API.
-        if ep.operation == "home" || ep.operation == "docs" || ep.operation == "openapi" { continue }
+        // The web page and the pages that serve the docs are not part of the documented API.
+        if ep.path == "/" || ep.path == "/app" || ep.path == "/openapi.json" || ep.path.starts_with("/docs") { continue }
         expected += 1
         let documented = paths.get(ep.path)?.get(std.text.lower(ep.method.name()))?
         assert documented.get("operationId")?.as_str() == .Some(ep.operation.clone())
@@ -104,6 +91,67 @@ test "the OpenAPI document matches the routes" {
         for i in 0..values.len() { found += values[i].len() }
     }
     assert found == expected
+}
+
+/// The member names of a JSON object, or the strings in a list, joined by spaces.
+priv fn names(value: std.json.Value) -> str {
+    let found: Vec<str> = match value {
+        .Object { keys, .. } => [keys[i].clone() for i in 0..keys.len()],
+        .List { items } => [items[i].as_str() ?? "?" for i in 0..items.len()],
+        _ => [],
+    }
+    std.text.join(found, " ")
+}
+
+test "the OpenAPI document matches the JSON types" {
+    let schemas = std.json.Value.parse(OPENAPI_JSON)?.get("components")?.get("schemas")?
+    let task = Task {
+        id: 1, title: "a", done: false, priority: .High, due: .None, tags: [], created: "", updated: "",
+    }
+    let draft = Task.Draft { title: "a" }
+    let patch = Task.Patch {}
+    let task_fields = names(std.json.Value.parse(std.json.encode(task))?)
+    assert names(schemas.get("Task")?.get("properties")?) == task_fields
+    assert names(schemas.get("Task")?.get("required")?) == task_fields
+    assert names(schemas.get("TaskDraft")?.get("properties")?) == names(std.json.Value.parse(std.json.encode(draft))?)
+    assert names(schemas.get("TaskPatch")?.get("properties")?) == names(std.json.Value.parse(std.json.encode(patch))?)
+    let health = std.json.encode(Health { status: "ok" })
+    assert names(schemas.get("Health")?.get("properties")?) == names(std.json.Value.parse(health)?)
+    let _ = std.json.decode<Task>(schemas.get("Task")?.get("examples")?.at(0)?.encode())?
+}
+
+/// The values an enum accepts in a query, as `http` lists them when it refuses another one.
+priv fn accepted<T: http.ParamValue>() -> str {
+    match try http.ParamValue.from_param<T>("?") {
+        .Err(http.ParamError.InvalidValue { expected, .. }) => std.text.replace(expected, ",", ""),
+        _ => "nothing",
+    }
+}
+
+test "the OpenAPI document matches the query of GET /tasks" {
+    let doc = std.json.Value.parse(OPENAPI_JSON)?
+    let list = doc.get("paths")?.get("/tasks")?.get("get")?
+    let query = http.format_query(Task.Query {
+        done: .Some(true), priority: .Some(.Low), tag: .Some("a"), q: .Some("a"), limit: .Some(1),
+    })
+    let params = list.get("parameters")?
+    let sent = query.split("&")
+    for i in 0..sent.len() {
+        let param = params.at(i)?
+        let name = param.get("name")?.as_str() ?? "?"
+        assert sent[i].starts_with("$name=")
+        if name == "sort" { assert "one of: ${names(param.get("schema")?.get("enum")?)}" == accepted<Task.Sort>() }
+        if name == "order" { assert "one of: ${names(param.get("schema")?.get("enum")?)}" == accepted<Task.Order>() }
+        if name == "limit" { assert param.get("schema")?.get("maximum")?.as_u64() == .Some(MAX_LIMIT) }
+    }
+    assert params.len() == sent.len()
+    let priorities = doc.get("components")?.get("schemas")?.get("Priority")?.get("enum")?
+    assert "one of: ${names(priorities)}" == accepted<Task.Priority>()
+    provide { std.sys.Clock.Fixed, TaskStore.Memory, Tasks.Live, Tasks.Http.App } {
+        let answer = http.call_req(http.TestReq.get("/tasks"))
+        let headers = list.get("responses")?.get("200")?.get("headers")?
+        assert answer.header(names(headers)) == .Some("0")
+    }
 }
 
 test "ports" {

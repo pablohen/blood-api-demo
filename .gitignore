@@ -7,4 +7,6 @@
 *.o
 *.obj
 /blood_api_demo
+/tasks
 *.dSYM/
+/data/

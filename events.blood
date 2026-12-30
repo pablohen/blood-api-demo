@@ -1,0 +1,113 @@
+/// Live updates: `GET /tasks/events` tells every client that listens which task changed.
+///
+/// The server handles requests and streams on one thread. A change is only queued while its
+/// request is answered; the server sends it afterwards, so a slow listener delays nobody.
+namespace blood_api_demo
+
+pub const EVENTS_PATH: str = "/tasks/events"
+/// Each stream keeps a connection open, so without a limit they could use up the open files the
+/// store needs.
+pub const MAX_STREAMS: u64 = 100
+
+/// Must differ from the ids `Tasks.Http.App` gives its routes, which count up from 0.
+priv const EVENTS_ROUTE: u32 = 1_000_000
+priv const TOPIC: str = "tasks"
+priv const HEARTBEAT_MS: u64 = 15_000
+/// Unsent bytes per stream, over a thousand changes. A client further behind is disconnected.
+priv const MAX_UNSENT_BYTES: u64 = 65_536
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Change.Kind { Added, Changed, Removed }
+
+/// The data of a `change` event. Clients fetch the task itself if they need it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Change {
+    pub kind: Change.Kind,
+    pub id: u64,
+}
+
+/// The limits for the `http.SseHub.Memory` that connects the store to the streams.
+pub const HUB_CONFIG: http.SseHubConfig = http.SseHubConfig {
+    max_pending_per_conn: 4096,
+    max_topics: 1,
+    max_topics_per_conn: 1,
+}
+
+priv fn announce(kind: Change.Kind, id: u64) needs { http.SseHub } {
+    let _ = http.SseHub.publish(TOPIC, http.SseFrame { event: "change", data: std.json.encode(Change { kind, id }) })
+}
+
+/// Announces each change after the store it wraps has made it. A change that fails, or that finds
+/// no task, is not announced.
+pub layer TaskStore.Announced: TaskStore needs { TaskStore, http.SseHub } {
+    fn insert(draft: Task.Draft, now: str) -> Task fails { StoreError } {
+        let made = TaskStore.insert(draft, now)?
+        announce(.Added, made.id)
+        made
+    }
+
+    fn change(id: u64, patch: Task.Patch, now: str) -> Option<Task> fails { StoreError } {
+        let changed = TaskStore.change(id, patch, now)?
+        if changed is .Some(_) { announce(.Changed, id) }
+        changed
+    }
+
+    fn remove(id: u64) -> bool fails { StoreError } {
+        let removed = TaskStore.remove(id)?
+        if removed { announce(.Removed, id) }
+        removed
+    }
+
+    ..
+}
+
+/// Starts a stream for this connection. `http` unsubscribes the connection when it closes.
+priv fn open_stream(conn: http.ConnId) -> http.Outcome needs { http.SseHub } {
+    if http.SseHub.subscriber_count(TOPIC) >= MAX_STREAMS || !http.SseHub.subscribe(conn, TOPIC) {
+        return .Reply(http.Response.status_problem(503))
+    }
+    .Sse {
+        head: http.ResponseHead.sse(),
+        config: http.SseConfig { max_queue_bytes: MAX_UNSENT_BYTES, heartbeat_ms: HEARTBEAT_MS },
+    }
+}
+
+/// Logs a request that never reaches the `App`, and so not `RequestLog` either.
+priv fn log_unwrapped(req: http.Request, status: u16) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(request_line(req.method(), req.path(), status, 0))
+}
+
+/// Refuses other websites, and adds `GET /tasks/events` to the routes of the `Exchange` it wraps. It is not a method of `Tasks`
+/// because `@derive(http.Api)` only makes routes that answer once.
+pub layer Tasks.WithEvents: http.Exchange needs { http.Exchange, http.SseHub, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add_stream(.Get, EVENTS_PATH, EVENTS_ROUTE)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        // Checked here and not in a layer of its own, so that no order of layers can let a stream past it.
+        if refuse_outsider(req) is .Some(refusal) {
+            log_unwrapped(req, refusal.status)
+            return .Reply(refusal)
+        }
+        if req.route_id == EVENTS_ROUTE {
+            let outcome = open_stream(meta.conn_id)
+            let status: u16 = match outcome { .Reply(refused) => refused.status, _ => 200 }
+            log_unwrapped(req, status)
+            return outcome
+        }
+        http.Exchange.handle(meta, mut req, body)
+    }
+
+    ..
+}
+
+/// Serves the provided `App` and the live updates on one port, like `http.serve` does for an `App`
+/// alone.
+pub fn serve_live(port: u16) needs { http.App, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    provide { http.Exchange.FromApp, Tasks.WithEvents, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+        http.serve_exchange(port)?
+    }
+}

@@ -1,0 +1,221 @@
+/// A command-line client for a running tasks server: `blood run blood_api_demo.client.main -- help`.
+/// `TASKS_URL` picks the server, and `API_KEY`, if set, is sent to it as a bearer token.
+///
+/// It has its own namespace so that its `main` stays apart from the server's.
+namespace blood_api_demo.client
+
+const DEFAULT_URL: str = "http://localhost:8080"
+
+/// Work with the tasks on a tasks server.
+@derive(cli.Command, Eq, Show)
+@cli.Command(name: "tasks", after_help: "TASKS_URL picks the server (default http://localhost:8080).\nAPI_KEY, if set, is sent to that server as a bearer token.")
+pub enum Command {
+    /// List tasks that match every filter
+    List {
+        /// Only tasks that are done; --no-done for those that are not
+        @cli.Command(negatable: true)
+        done: Option<bool>,
+        /// Only tasks with this priority
+        priority: Option<blood_api_demo.Task.Priority>,
+        /// Only tasks with this tag
+        tag: Option<str>,
+        /// Only tasks with this text in the title
+        q: Option<str>,
+        /// What to sort by
+        @cli.Command(default: "id")
+        sort: blood_api_demo.Task.Sort,
+        /// Which way to sort
+        @cli.Command(default: "asc")
+        order: blood_api_demo.Task.Order,
+        /// How many tasks to show at most, from 1 to 100
+        limit: Option<u64>,
+    },
+    /// Add a task
+    Add {
+        @cli.Command(positional: true)
+        title: str,
+        /// How much it matters; a new task is normal
+        priority: Option<blood_api_demo.Task.Priority>,
+        /// A date, YYYY-MM-DD
+        due: Option<str>,
+        /// Repeat it to give several tags
+        tag: Vec<str>,
+    },
+    /// Mark a task as done
+    Done {
+        @cli.Command(positional: true)
+        id: u64,
+    },
+    /// Change the given fields of a task
+    Edit {
+        @cli.Command(positional: true)
+        id: u64,
+        title: Option<str>,
+        priority: Option<blood_api_demo.Task.Priority>,
+        /// A date, YYYY-MM-DD, or "" for none
+        due: Option<str>,
+        /// Replaces all tags; repeat it to give several, or give "" for none
+        tag: Vec<str>,
+    },
+    /// Delete a task
+    Rm {
+        @cli.Command(positional: true)
+        id: u64,
+    },
+    /// Show this help
+    Help,
+}
+
+/// `text` without the characters a terminal acts on or a reader can't see, since a task's text can
+/// come from anyone.
+priv fn printable(text: str) -> str {
+    let kept = ""
+    for c in text.chars() {
+        if !std.text.is_term_hazard(c) { kept.push(std.text.from_scalar(c)) }
+    }
+    kept
+}
+
+/// Columns are as wide as their widest cell on screen, where some characters take two places.
+priv fn table(rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = []
+    for row in rows {
+        for i in 0..row.len() {
+            let width = std.text.str_width(row[i])
+            if i == widths.len() { widths.push(width) } else { widths[i] = std.num.max(widths[i], width) }
+        }
+    }
+    let out = ""
+    for row in rows {
+        for i in 0..row.len() {
+            out.push(row[i])
+            // Nothing follows the last column, so it needs no padding.
+            if i + 1 < row.len() { out.push(" ".repeat(widths[i] + 2 - std.text.str_width(row[i]))) }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn task_table(tasks: Vec<blood_api_demo.Task>) -> str {
+    let rows: Vec<Vec<str>> = [["ID", "DONE", "PRIORITY", "DUE", "TAGS", "TITLE"]]
+    for task in tasks {
+        let priority = ""
+        http.ParamValue.write_param(task.priority, mut priority)
+        rows.push([
+            "${task.id}",
+            if task.done { "yes" } else { "no" },
+            priority,
+            printable(task.due ?? "-"),
+            if task.tags.is_empty() { "-" } else { printable(std.text.join(task.tags, ",")) },
+            printable(task.title),
+        ])
+    }
+    table(rows)
+}
+
+/// What to do about a refusal the server didn't explain. Only `list` sends a GET, and it names no task.
+priv fn hint(status: u16, method: http.Method) -> str {
+    match status {
+        400 => "a tag has 1 to 30 characters, and --limit is from 1 to 100",
+        401 => "set API_KEY to the server's key",
+        404 => if method == .Get { "TASKS_URL is not a tasks server" } else { "there is no such task" },
+        422 => "a title can't be blank, a due date is YYYY-MM-DD, and a task has at most 10 tags of at most 30 characters",
+        _ => "",
+    }
+}
+
+/// The `detail` of a problem answer, or an empty text if it has none.
+priv fn problem_detail(body: Vec<u8>) -> str {
+    let text = std.text.from_utf8_slice(body) ?? return ""
+    let problem = std.json.decode<http.ProblemDetails>(text) ?? return ""
+    problem.detail
+}
+
+/// Says why a request failed, and with which code to exit: 2 if a setting is wrong, else 1.
+priv fn explain(error: http.ClientError, server: str) -> (str, u8) {
+    match error {
+        .Request { kind: .InvalidUrl { .. }, .. } => ("TASKS_URL is not an address like $DEFAULT_URL", 2),
+        .Request { kind: .InvalidHeader { .. }, .. } => ("API_KEY can't be sent as a bearer token", 2),
+        .Request { kind: .Connect { .. } | .Dns { .. }, .. } => ("cannot reach $server; is the server running?", 1),
+        .Request { .. } => ("cannot reach the server: ${error.describe()}", 1),
+        .Response { status, method, body, kind: .Status, .. } => {
+            let detail = problem_detail(body)
+            let why = if detail.len() > 0 { detail } else { hint(status, method) }
+            let answer = "the server answered $status ${http.reason(status)}".trim()
+            (if why.len() > 0 { "$answer: $why" } else { answer }, 1)
+        },
+        .Response { .. } => ("the server's answer is not from a tasks server: ${error.describe()}", 1),
+    }
+}
+
+/// Sends the command to `server` and answers what to print.
+priv fn perform(command: Command, server: str) -> str needs { http.Call } fails { http.ClientError } {
+    let api = blood_api_demo.Tasks.Http.Client { base: server.clone() }
+    match move command.clone() {
+        .List { done, priority, tag, q, sort, order, limit } => {
+            let query = blood_api_demo.Task.Query { done, priority, tag, q, sort, order, limit }
+            task_table(api.list(query)?.body)
+        },
+        .Add { title, priority, due, tag } => {
+            let made = api.add(blood_api_demo.Task.Draft { title, priority, due, tags: .Some(tag) })?
+            "added task ${made.id}: ${printable(made.title)}\n"
+        },
+        .Done { id } => {
+            let changed = api.update(id, blood_api_demo.Task.Patch { done: .Some(true) })?
+            "finished task $id: ${printable(changed.title)}\n"
+        },
+        .Edit { id, title, priority, due, tag } => {
+            // The API drops blank tags, so `--tag ""` alone leaves none.
+            let tags: Option<Vec<str>> = if tag.is_empty() { .None } else { .Some(tag) }
+            let changed = api.update(id, blood_api_demo.Task.Patch { title, priority, due, tags })?
+            "changed task $id: ${printable(changed.title)}\n"
+        },
+        .Rm { id } => {
+            api.remove(id)?
+            "deleted task $id\n"
+        },
+        .Help => cli.help(cli.describe<Command>(""), cli.ROOT_CMD, .Long),
+    }
+}
+
+/// Runs one command and answers the program's exit code.
+pub fn run(command: Command, server: str) -> u8 needs { http.Call, std.sys.Stdio } {
+    if command is .Edit { title: .None, priority: .None, due: .None, tag, .. } && tag.is_empty() {
+        return cli.report(cli.refuse("error: edit needs --title, --priority, --due or --tag\n"))
+    }
+    try {
+        std.sys.Stdio.write_out(perform(command, server)?)?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("tasks: cannot write the output: $kind")
+            1
+        },
+        error => {
+            let (message, code) = explain(error, server)
+            std.sys.Stdio.eprintln("tasks: ${printable(message)}")
+            code
+        },
+    }
+}
+
+/// Runs a command with the key, if there is one, on every request. The client follows no redirects,
+/// so only `server` sees the key.
+pub fn run_with_key(command: Command, server: str, key: str) -> u8 needs { http.Client, std.sys.Stdio } {
+    if key.is_empty() {
+        provide { http.Call.FromClient } { run(command, server) }
+    } else {
+        provide { http.Client.Bearer(key.clone()), http.Call.FromClient } { run(command, server) }
+    }
+}
+
+pub fn main() -> u8 {
+    // The server usually runs on this machine, without TLS.
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(config) } {
+        let server = std.sys.Env.var_non_empty("TASKS_URL") ?? DEFAULT_URL.clone()
+        let key = std.sys.Env.var("API_KEY") ?? ""
+        cli.run_as<Command>("", "", { command => run_with_key(command, server, key) })
+    }
+}

@@ -1,0 +1,12 @@
+/// Serves the Swagger UI files that are compiled into the program, so the docs work offline and a
+/// built binary runs from any folder.
+namespace blood_api_demo
+
+/// Browsers may keep the file for a year without asking again: its path holds the version, so
+/// another version has another path.
+pub fn docs_asset(content_type: str, text: str) -> http.Response {
+    http.Response.text(200, text.clone())
+        .with_content_type(content_type)
+        .with_header("Cache-Control", "public, max-age=31536000, immutable")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
